@@ -1,0 +1,45 @@
+# ---- 依赖 ----
+node_modules/
+
+# ---- 参考资料（第三方仓库副本，含嵌套 .git 与 .tgz）----
+refs/
+
+# ---- 临时解包 / 构建产物 ----
+_asar_out/
+dist/
+build/
+*.tgz
+*.tar.gz
+
+# ---- 备份文件 ----
+*.bak
+*.bak-*
+*.orig
+*.rej
+
+# ---- 临时探测脚本与残留 ----
+_*.mjs
+_probe*
+*.probe.mjs
+test/manual-*.mjs
+*.out
+
+# ---- 含凭证的本地文件（禁止入库）----
+.env
+.env.*
+.secrets*
+*.pem
+*.key
+credentials.local.*
+cookies*.json
+*token*.json
+*-token.txt
+debug*.log
+*.log
+
+# ---- 系统 / 编辑器 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

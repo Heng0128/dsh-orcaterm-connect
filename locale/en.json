@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OrcaTerm Connect",
+    "description": "Expose Tencent OrcaTerm's built-in LightAI assistant as a DSH LLM provider"
+  }
+}

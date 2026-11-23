@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OrcaTerm 连接",
+    "description": "将腾讯云 OrcaTerm 内置的 LightAI 助手接入 DSH，作为 LLM 模型提供商"
+  }
+}

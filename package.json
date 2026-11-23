@@ -1,0 +1,66 @@
+{
+  "name": "dsh-orcaterm-connect",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "把腾讯云 OrcaTerm 内置的 LightAI 助手接入 DeepSeek Harness（DSH），作为 LLM provider：自动复用桌面端登录态、真流式、工具闭环与图片输入",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "orcaterm",
+    "lightai",
+    "tencent",
+    "llm-adapter"
+  ],
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "title.js",
+    "retry.js",
+    "service.js",
+    "credentials.js",
+    "protocol.js",
+    "envelope.js",
+    "messages.js",
+    "tool-prompt.js",
+    "usage.js",
+    "session-map.js",
+    "credentials-cdp.js",
+    "client.js",
+    "proxy-http.js",
+    "launch-cdp.js",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-0 <5.0.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node test/session-map.test.mjs && node test/cdp.test.mjs && node test/credentials.test.mjs && node test/proxy-http.test.mjs && node test/launch.test.mjs && node test/protocol.test.mjs && node test/adapter.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
