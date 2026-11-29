@@ -47,21 +47,117 @@ function purposeOf(options) {
   return /^[a-z0-9][a-z0-9-]{0,31}$/u.test(purpose) ? purpose : "";
 }
 
-function lastUserText(messages) {
-  if (!Array.isArray(messages)) return undefined;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i];
-    if (m?.role !== "user") continue;
-    if (typeof m.content === "string") return m.content;
-    if (Array.isArray(m.content)) {
-      const text = m.content
-        .filter((b) => b && b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n");
-      if (text) return text;
-    }
+function readField(value, key) {
+  try {
+    return value?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function stringField(value, key) {
+  const field = readField(value, key);
+  return typeof field === "string" ? field : undefined;
+}
+
+function firstStringField(value, keys) {
+  for (const key of keys) {
+    const field = stringField(value, key);
+    if (field !== undefined) return field;
   }
   return undefined;
+}
+
+function payloadDigest(value) {
+  const hash = createHash("sha256");
+  if (typeof value === "string") {
+    hash.update(value);
+  } else if (ArrayBuffer.isView(value)) {
+    hash.update(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  } else if (value instanceof ArrayBuffer) {
+    hash.update(Buffer.from(value));
+  } else if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    hash.update(Buffer.from(value));
+  } else {
+    return "";
+  }
+  return hash.digest("hex");
+}
+
+// 附件优先使用宿主提供的内容 id；只有缺少 id 时才哈希原始载荷。
+function attachmentProjection(block) {
+  const type = readField(block, "type");
+  if (type !== "image" && type !== "file") return null;
+  const attachment = readField(block, "attachment");
+  const source = readField(block, "source");
+  const id = firstStringField(attachment, ["attachmentId", "id"])
+    ?? firstStringField(block, ["attachmentId", "id"]);
+  const payload = readField(source, "data") ?? readField(block, "data") ?? readField(attachment, "data");
+  return [
+    type,
+    id ?? "",
+    stringField(attachment, "name") ?? stringField(block, "name") ?? "",
+    stringField(attachment, "mediaType") ?? stringField(block, "mediaType") ?? stringField(source, "mediaType") ?? "",
+    firstStringField(source, ["url", "path"]) ?? "",
+    id ? "" : payloadDigest(payload),
+  ];
+}
+
+// 不递归序列化原始对象，因此循环引用不会导致崩溃。
+function contentProjection(message) {
+  const content = readField(message, "content");
+  if (typeof content === "string") return [["text", content]];
+  if (!Array.isArray(content)) return [];
+
+  const parts = [];
+  for (const block of content) {
+    const type = readField(block, "type");
+    if (type === "text") {
+      const text = readField(block, "text");
+      if (typeof text === "string") parts.push(["text", text]);
+    } else if (type === "tool-call" || type === "tool_call") {
+      const id = firstStringField(block, ["id", "toolCallId", "tool_call_id"]);
+      const name = stringField(block, "name");
+      if (id !== undefined || name !== undefined) {
+        parts.push(["tool-call", id ?? "", name ?? ""]);
+      }
+    } else {
+      const attachment = attachmentProjection(block);
+      if (attachment) parts.push(attachment);
+    }
+  }
+  return parts;
+}
+
+function toolCallsProjection(message) {
+  const calls = [];
+  for (const key of ["toolCalls", "tool_calls"]) {
+    const list = readField(message, key);
+    if (!Array.isArray(list)) continue;
+    for (const call of list) {
+      const fn = readField(call, "function");
+      const id = firstStringField(call, ["id", "toolCallId", "tool_call_id"]);
+      const name = stringField(call, "name") ?? stringField(fn, "name");
+      if (id !== undefined || name !== undefined) calls.push([id ?? "", name ?? ""]);
+    }
+  }
+  return calls;
+}
+
+function messagesDigest(messages) {
+  const fingerprint = [];
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      fingerprint.push([
+        stringField(message, "role") ?? "",
+        firstStringField(message, ["toolCallId", "tool_call_id"]) ?? "",
+        stringField(message, "name") ?? "",
+        contentProjection(message),
+        toolCallsProjection(message),
+      ]);
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(fingerprint)).digest("hex").slice(0, 32);
 }
 
 /**
@@ -71,24 +167,17 @@ function lastUserText(messages) {
  * @returns {{ resolve: (options: object) => { cid: string, source: string } }}
  */
 export function createSessionResolver({ currentAgent }) {
-  let lastSessionId;
-
   function resolveBase(opts) {
     if (typeof opts.sessionId === "string" && opts.sessionId.length > 0) {
-      lastSessionId = opts.sessionId;
       return { cid: `cid-${normalize(opts.sessionId)}-orcaterm-${CID_EPOCH}`, source: "options" };
     }
 
     const agentId = sessionIdOf(currentAgent());
     if (agentId) {
-      lastSessionId = agentId;
       return { cid: `cid-${normalize(agentId)}-orcaterm-${CID_EPOCH}`, source: "session" };
     }
 
-    const text = String(lastUserText(opts.messages) ?? "");
-    const digest = createHash("sha256").update(text).digest("hex").slice(0, 32);
-    const seed = lastSessionId ? normalize(lastSessionId) : digest;
-    return { cid: `cid-dsh-${seed}-orcaterm-${CID_EPOCH}`, source: "fallback" };
+    return { cid: `cid-dsh-${messagesDigest(opts.messages)}-orcaterm-${CID_EPOCH}`, source: "fallback" };
   }
 
   function resolve(options) {

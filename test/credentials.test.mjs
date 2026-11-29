@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { harvestDesktopCookies, parseRawCookieEntry } from "../credentials.js";
+import { buildConsoleCookie, harvestDesktopCookies, parseRawCookieEntry } from "../credentials.js";
 
 let checks = 0;
 
@@ -128,6 +128,18 @@ eq(parseRawCookieEntry({ raw_cookie: "garbage" }), null, "无等号的 raw_cooki
     if (prev === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = prev;
     rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// 8) buildConsoleCookie 保留合法值，但拒绝所有 C0/C1 控制字符。
+{
+  eq(buildConsoleCookie({ uin: "123", skey: "abc=def", p_skey: "xyz" }), "uin=123; skey=abc=def; p_skey=xyz", "合法控制台 Cookie 应保持");
+  eq(buildConsoleCookie({}), "", "空控制台凭证应返回空串");
+  for (const field of ["uin", "skey", "p_skey"]) {
+    for (const control of ["\r", "\n", "\0", "\x01", "\x1f", "\x7f", "\x85", "\x9f"]) {
+      assert.throws(() => buildConsoleCookie({ [field]: `value${control}X-Evil: yes` }), /非法控制字符/);
+      checks += 1;
+    }
   }
 }
 

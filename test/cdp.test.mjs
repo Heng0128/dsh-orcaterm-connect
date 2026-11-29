@@ -21,6 +21,48 @@ const raw = JSON.stringify({
   userId: { value: "user-1" },
 });
 
+class FakeWebSocket {
+  static instances = [];
+
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => this.listeners.get("open")?.());
+  }
+
+  addEventListener(type, listener) {
+    this.listeners.set(type, listener);
+  }
+
+  send(body) {
+    const message = JSON.parse(body);
+    queueMicrotask(() => this.listeners.get("message")?.({
+      data: JSON.stringify({ id: message.id, result: { result: { value: raw } } }),
+    }));
+  }
+
+  close() {}
+}
+
+async function withCdpMock(pages, fn) {
+  const previousFetch = globalThis.fetch;
+  const previousWebSocket = globalThis.WebSocket;
+  const fetchCalls = [];
+  FakeWebSocket.instances = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url: String(url), init });
+    return new Response(JSON.stringify(pages), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  globalThis.WebSocket = FakeWebSocket;
+  try {
+    return await fn({ fetchCalls, sockets: FakeWebSocket.instances });
+  } finally {
+    globalThis.fetch = previousFetch;
+    globalThis.WebSocket = previousWebSocket;
+  }
+}
+
 // 1. 正常解析
 {
   const parsed = parseTauriCookies(raw);
@@ -66,5 +108,77 @@ const raw = JSON.stringify({
   assert.equal(threw, false, "端口未开时不应抛异常");
   assert.equal(result, null, "端口未开时应返回 null");
 }
+
+// 5. 精确 tauri origin + 同端口 loopback WebSocket 才允许采集。
+await withCdpMock([
+  {
+    url: "http://tauri.localhost/index.html",
+    webSocketDebuggerUrl: "ws://127.0.0.1:9223/devtools/page/1",
+  },
+], async ({ fetchCalls, sockets }) => {
+  const result = await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 });
+  assert.equal(result?.token, token);
+  assert.equal(result?.source, "cdp:9223");
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, "ws://127.0.0.1:9223/devtools/page/1");
+  assert.equal(fetchCalls[0].url, "http://127.0.0.1:9223/json/list");
+  assert.equal(fetchCalls[0].init.redirect, "error", "发现端点不得跟随重定向");
+});
+
+// 6. IPv6 loopback 同端口也可接受；localhost 名称不当作可验证的 IP loopback。
+await withCdpMock([
+  { url: "http://tauri.localhost/", webSocketDebuggerUrl: "ws://[::1]:9223/devtools/page/2" },
+], async ({ sockets }) => {
+  assert.equal((await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 }))?.token, token);
+  assert.equal(sockets[0].url, "ws://[::1]:9223/devtools/page/2");
+});
+await withCdpMock([
+  { url: "http://tauri.localhost/", webSocketDebuggerUrl: "ws://localhost:9223/devtools/page/2" },
+], async ({ sockets }) => {
+  assert.equal(await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 }), null);
+  assert.equal(sockets.length, 0, "localhost 名称不得绕过 loopback IP 校验");
+});
+
+// 7. 前缀相似域名、其它 scheme/端口、userinfo 或非 tauri 页面均拒绝。
+for (const url of [
+  "http://tauri.localhost.evil/",
+  "https://tauri.localhost/",
+  "http://tauri.localhost:9224/",
+  "http://user:pass@tauri.localhost/",
+  "http://127.0.0.1/",
+]) {
+  await withCdpMock([
+    { url, webSocketDebuggerUrl: "ws://127.0.0.1:9223/devtools/page/1" },
+  ], async ({ sockets }) => {
+    assert.equal(await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 }), null, `页面 URL 应拒绝：${url}`);
+    assert.equal(sockets.length, 0, `页面 URL 非法时不得连接 WebSocket：${url}`);
+  });
+}
+
+// 8. WebSocket 必须是 ws、同端口、loopback IP，且不能带 userinfo。
+for (const wsUrl of [
+  "ws://127.0.0.1:9224/devtools/page/1",
+  "ws://example.com:9223/devtools/page/1",
+  "ws://127.0.0.1.evil:9223/devtools/page/1",
+  "wss://127.0.0.1:9223/devtools/page/1",
+  "ws://user:pass@127.0.0.1:9223/devtools/page/1",
+]) {
+  await withCdpMock([
+    { url: "http://tauri.localhost/", webSocketDebuggerUrl: wsUrl },
+  ], async ({ sockets }) => {
+    assert.equal(await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 }), null, `WebSocket URL 应拒绝：${wsUrl}`);
+    assert.equal(sockets.length, 0, `WebSocket URL 非法时不得发起连接：${wsUrl}`);
+  });
+}
+
+// 9. 第一条 tauri 页面的 ws 非法时，应继续寻找后续同时满足两项校验的页面。
+await withCdpMock([
+  { url: "http://tauri.localhost/bad", webSocketDebuggerUrl: "ws://example.com:9223/devtools/page/bad" },
+  { url: "http://tauri.localhost/good", webSocketDebuggerUrl: "ws://127.0.0.1:9223/devtools/page/good" },
+], async ({ sockets }) => {
+  assert.equal((await harvestDesktopLiveToken({ port: 9223, timeoutMs: 1000 }))?.token, token);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, "ws://127.0.0.1:9223/devtools/page/good");
+});
 
 console.log("CDP TESTS PASSED");

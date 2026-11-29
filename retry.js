@@ -13,12 +13,14 @@ export function backoffMs(attempt) {
 
 /** 等待 ms 毫秒；signal 中止时立即 resolve，让上层走取消分支。 */
 export function delay(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener?.(
-      "abort",
-      () => { clearTimeout(timer); resolve(); },
-      { once: true }
-    );
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener?.("abort", finish, { once: true });
   });
 }

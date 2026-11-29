@@ -6,10 +6,12 @@
  * 请求（chat / token 续期 / cgi）在配置了代理时改走这里的实现。
  *
  * 零依赖：net + tls + stream 手工实现。支持：
- *   - https：CONNECT 隧道 + TLS（SNI），请求体为字符串/Buffer；
- *   - http：绝对形请求（GET http://host/path 直接发给代理）；
+ *   - http / https 代理（HTTPS 代理先与代理完成 TLS + SNI）；
+ *   - http 目标：绝对形请求（GET http://host/path 直接发给代理）；
+ *   - https 目标：CONNECT 隧道 + TLS（SNI），请求体为字符串/Buffer；
+ *   - 代理 URL 凭证：解码后作为 Basic Proxy-Authorization，只发往代理；
  *   - 响应体三种框架：chunked / content-length / 读到关闭；
- *   - AbortSignal 中止；timeoutMs 整体超时；localhost 目标自动绕过代理。
+ *   - AbortSignal 中止；timeoutMs 响应头超时；localhost 目标自动绕过代理。
  *
  * 关键细节：CONNECT 头用拉模式（socket.read()）解析，多出来的字节（可能已到
  * 的 TLS ServerHello）留在 socket 内部缓冲里，交给 tls.connect({ socket })
@@ -23,6 +25,8 @@ import { platform } from "node:os";
 
 const REG_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const PROXY_DETECT_TTL_MS = 60_000;
+const MAX_RESPONSE_HEAD_BYTES = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES = MAX_RESPONSE_HEAD_BYTES;
 
 /** 目标是否应绕过代理（本机地址：CDP 调试端口等绝不许走代理）。 */
 export function shouldBypassProxy(url) {
@@ -34,12 +38,55 @@ export function shouldBypassProxy(url) {
   }
 }
 
-/** 归一化代理地址：缺省补 http://，空串原样返回。 */
+/** 归一化代理地址：缺省补 http://；仅允许 HTTP/HTTPS，空串原样返回。 */
 export function normalizeProxyUrl(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return "";
-  if (/^https?:\/\//i.test(s)) return s;
-  return `http://${s}`;
+  const candidate = /^[a-z][a-z\d+.-]*:\/\//i.test(s) ? s : `http://${s}`;
+  let url;
+  try {
+    url = new URL(candidate);
+  } catch {
+    throw new Error("代理地址非法");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("代理地址仅支持 http/https");
+  }
+  if (!url.hostname) throw new Error("代理地址缺少主机名");
+  return candidate;
+}
+
+/** 解析代理协议、默认端口、SNI 主机名与 URL 凭证；错误信息不携带原始 URL。 */
+export function parseProxyUrl(raw) {
+  const url = new URL(normalizeProxyUrl(raw));
+  const hostname = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+    ? url.hostname.slice(1, -1)
+    : url.hostname;
+  let username;
+  let password;
+  try {
+    username = decodeURIComponent(url.username);
+    password = decodeURIComponent(url.password);
+  } catch {
+    throw new Error("代理地址凭证编码非法");
+  }
+  const authorization = username || password
+    ? `Basic ${Buffer.from(`${username}:${password}`, "utf8").toString("base64")}`
+    : "";
+  const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("代理地址端口非法");
+  return { url, protocol: url.protocol.slice(0, -1), hostname, port, authorization };
+}
+
+/** 日志/面板文案用的代理地址：只保留 scheme、主机与端口，移除路径中的敏感信息。 */
+export function redactProxyUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  try {
+    return new URL(normalizeProxyUrl(s)).origin;
+  } catch {
+    return "<invalid proxy>";
+  }
 }
 
 // ---------------- 系统代理探测（WinINET），结果缓存 60s ----------------
@@ -74,7 +121,11 @@ export function parseWindowsProxy(regOutput) {
   const enable = String(regOutput).match(/ProxyEnable\s+REG_DWORD\s+(0x)?([0-9a-f]+)/i)?.[2];
   const server = String(regOutput).match(/ProxyServer\s+REG_SZ\s+(.+?)\s*(?:\r?\n|$)/i)?.[1]?.trim();
   if (enable && parseInt(enable, enable.startsWith("0x") || enable.startsWith("0X") ? 16 : 10) === 1 && server) {
-    return normalizeProxyUrl(server);
+    try {
+      return normalizeProxyUrl(server);
+    } catch {
+      return "";
+    }
   }
   return "";
 }
@@ -133,13 +184,22 @@ export class Unchunker extends BodyReadable {
   }
 
   write(chunk) {
-    if (this._eof) return;
+    if (this._eof || this.destroyed) return;
     this._buf = Buffer.concat([this._buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
     const out = [];
     while (true) {
       if (this._size < 0) {
-        // 需要解析 size 行
+        // 需要解析 size 行；无换行的恶意响应不能无限累积。
         const idx = this._buf.indexOf("\r\n");
+        // 末尾单独的 \r 可能是下一帧 CRLF 的前半段，不计入行长。
+        const lineBytes = idx === -1
+          ? this._buf.length - (this._buf.at(-1) === 13 ? 1 : 0)
+          : idx;
+        if (lineBytes > MAX_CHUNK_LINE_BYTES) {
+          this._buf = Buffer.alloc(0);
+          this.destroy(new Error("代理 chunk 行超过 64KB"));
+          return;
+        }
         if (idx === -1) break;
         const line = this._buf.slice(0, idx).toString("latin1");
         const m = line.match(/^([0-9a-fA-F]+)(?:;[^\r\n]*)?$/);
@@ -230,7 +290,13 @@ function buildBodyStream(rawStream, rest, head) {
   } else if (String(head.headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
     final = new Unchunker();
   } else if (head.headers["content-length"] != null) {
-    final = new TakeN(Number(head.headers["content-length"]));
+    const rawLength = String(head.headers["content-length"]).trim();
+    const length = Number(rawLength);
+    if (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(length)) {
+      try { rawStream.destroy(); } catch { /* 忽略 */ }
+      throw new Error(`非法 content-length: ${rawLength.slice(0, 80)}`);
+    }
+    final = new TakeN(length);
   } else {
     // 无框架：依赖连接关闭（请求头带 Connection: close），原始字节直通
     final = new BodyReadable();
@@ -263,7 +329,42 @@ function normalizeHeaders(h) {
   return [];
 }
 
-function sendRequest(stream, target, method, headers, body, absoluteForm, resolve, fail) {
+/**
+ * 直连选项的不可变副本：移除大小写不敏感的代理认证头，其余选项原样保留。
+ * 支持原生 fetch 的 Headers、头数组和普通对象；不含代理认证头时返回原 options。
+ */
+export function withoutProxyAuthorization(options = {}) {
+  const headers = options?.headers;
+  if (headers == null) return options;
+
+  let directHeaders;
+  let removed = false;
+  if (headers instanceof Headers) {
+    if (!headers.has("proxy-authorization")) return options;
+    directHeaders = new Headers(headers);
+    directHeaders.delete("proxy-authorization");
+    removed = true;
+  } else if (Array.isArray(headers)) {
+    directHeaders = headers.filter(([key]) => {
+      if (String(key).toLowerCase() !== "proxy-authorization") return true;
+      removed = true;
+      return false;
+    });
+  } else if (typeof headers === "object") {
+    directHeaders = { ...headers };
+    for (const key of Object.keys(directHeaders)) {
+      if (key.toLowerCase() === "proxy-authorization") {
+        delete directHeaders[key];
+        removed = true;
+      }
+    }
+  } else {
+    return options;
+  }
+  return removed ? { ...options, headers: directHeaders } : options;
+}
+
+function sendRequest(stream, target, method, headers, body, absoluteForm, resolve, fail, onRequestStart) {
   const lines = [`${method} ${absoluteForm ? target.href : target.pathname + target.search} HTTP/1.1`];
   const lower = {};
   for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
@@ -285,7 +386,18 @@ function sendRequest(stream, target, method, headers, body, absoluteForm, resolv
     if (headDone) return; // body 帧由 buildBodyStream 接管
     headBuf += d.toString("latin1");
     const idx = headBuf.indexOf("\r\n\r\n");
-    if (idx === -1) return;
+    if (idx === -1) {
+      if (headBuf.length > MAX_RESPONSE_HEAD_BYTES) {
+        fail(new Error("代理响应头超过 64KB"));
+        try { stream.destroy(); } catch { /* 忽略 */ }
+      }
+      return;
+    }
+    if (idx > MAX_RESPONSE_HEAD_BYTES) {
+      fail(new Error("代理响应头超过 64KB"));
+      try { stream.destroy(); } catch { /* 忽略 */ }
+      return;
+    }
     const headText2 = headBuf.slice(0, idx);
     const rest = Buffer.from(headBuf.slice(idx + 4), "latin1");
     const parsed = parseHead(headText2);
@@ -294,14 +406,19 @@ function sendRequest(stream, target, method, headers, body, absoluteForm, resolv
       headBuf = rest.toString("latin1");
       return;
     }
+    if (parsed.status < 200 || parsed.status > 599) {
+      fail(new Error(`代理返回非法 HTTP 状态行: ${headText2.split("\r\n")[0]}`));
+      try { stream.destroy(); } catch { /* 忽略 */ }
+      return;
+    }
     headBuf = "";
     headDone = true; // 本 handler 之后只空转（headDone 短路），body 交给 buildBodyStream
-    const respHeaders = new Headers();
-    for (const [k, v] of Object.entries(parsed.headers)) respHeaders.append(k, v);
-    const bodyStream = buildBodyStream(stream, rest, parsed);
     try {
+      const respHeaders = new Headers();
+      for (const [k, v] of Object.entries(parsed.headers)) respHeaders.append(k, v);
+      const bodyStream = buildBodyStream(stream, rest, parsed);
       const res = new Response(bodyStream == null ? null : Readable.toWeb(bodyStream), {
-        status: parsed.status || 200,
+        status: parsed.status,
         statusText: parsed.statusText,
         headers: respHeaders,
       });
@@ -315,36 +432,118 @@ function sendRequest(stream, target, method, headers, body, absoluteForm, resolv
     if (!headDone) fail(new Error("连接在响应头前关闭"));
   });
 
+  onRequestStart?.();
   stream.write(headText);
   if (body != null) stream.write(Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
+}
+
+/** 发送 CONNECT 并等待代理响应头；只消费到 \r\n\r\n，后续 TLS 字节留在 socket 缓冲。 */
+function sendConnectRequest(stream, target, authorization, dbg, fail, onTunnel) {
+  // 目标必须带显式端口：mihomo/Clash 按 domain+port 匹配规则，省略端口会落进 DIRECT。
+  const connectTarget = `${target.hostname}:${target.port || 443}`;
+  const lines = [
+    `CONNECT ${connectTarget} HTTP/1.1`,
+    `host: ${connectTarget}`,
+    "proxy-connection: keep-alive",
+  ];
+  if (authorization) lines.push(`proxy-authorization: ${authorization}`);
+  const headText = lines.join("\r\n") + "\r\n\r\n";
+
+  let head = "";
+  let done = false;
+  const cleanup = () => {
+    stream.removeListener("readable", onReadable);
+    stream.removeListener("close", onClose);
+  };
+  const failHead = (error) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    fail(error);
+  };
+  const onClose = () => failHead(new Error("连接在 CONNECT 响应头前关闭"));
+  const onReadable = () => {
+    if (done) return;
+    let byte;
+    while ((byte = stream.read(1)) !== null) {
+      head += String.fromCharCode(byte[0]);
+      if (head.length >= 4 && head.slice(-4) === "\r\n\r\n") {
+        if (head.length - 4 > MAX_RESPONSE_HEAD_BYTES) {
+          failHead(new Error("代理 CONNECT 响应头超过 64KB"));
+          return;
+        }
+        const statusLine = head.split("\r\n")[0];
+        done = true;
+        cleanup();
+        dbg("CONNECT head:", statusLine);
+        if (!/^HTTP\/1\.\d 2\d\d(?:\s|$)/.test(statusLine)) {
+          const statusCode = Number(statusLine.match(/^HTTP\/1\.\d (\d{3})(?:\s|$)/)?.[1]);
+          const error = new Error(`代理 CONNECT 被拒绝：${statusLine}`);
+          if (statusCode === 401 || statusCode === 403 || statusCode === 407) {
+            error.code = "ERR_PROXY_AUTHENTICATION";
+          }
+          fail(error);
+          return;
+        }
+        onTunnel();
+        return;
+      }
+      if (head.length > MAX_RESPONSE_HEAD_BYTES) {
+        failHead(new Error("代理 CONNECT 响应头超过 64KB"));
+        return;
+      }
+    }
+  };
+
+  stream.on("readable", onReadable);
+  stream.once("close", onClose);
+  try {
+    stream.write(headText);
+  } catch (error) {
+    failHead(error);
+  }
 }
 
 /**
  * 创建经代理的 fetch（API 与 WHATWG fetch 的子集兼容：url + {method, headers, body, signal}）。
  *
- * @param {string} proxyUrl 代理地址，如 "http://127.0.0.1:7897"。
+ * @param {string} proxyUrl HTTP/HTTPS 代理地址，可带 URL 凭证。
  * @returns {(url: string|URL, options?: object) => Promise<Response>}
  */
 export function createProxyFetch(proxyUrl) {
-  const p = new URL(normalizeProxyUrl(proxyUrl) || "http://127.0.0.1:7897");
-  const proxyHost = p.hostname;
-  const proxyPort = p.port ? Number(p.port) : 80;
+  const proxy = parseProxyUrl(proxyUrl || "http://127.0.0.1:7897");
+  const proxyHost = proxy.hostname;
+  const proxyPort = proxy.port;
+  const proxyTls = proxy.protocol === "https";
 
   return function proxyFetch(input, options = {}) {
     const target = new URL(input);
-    if (shouldBypassProxy(target.href)) return fetch(input, options);
+    if (shouldBypassProxy(target.href)) return fetch(input, withoutProxyAuthorization(options));
     if (target.protocol !== "https:" && target.protocol !== "http:") {
       return Promise.reject(new Error(`proxy fetch 不支持协议 ${target.protocol}`));
     }
     const useTls = target.protocol === "https:";
     const method = String(options.method || "GET").toUpperCase();
-    const headers = normalizeHeaders(options.headers);
+    const targetHeaderEntries = [];
+    let proxyAuthorization = proxy.authorization;
+    for (const [key, value] of normalizeHeaders(options.headers)) {
+      if (String(key).toLowerCase() === "proxy-authorization") {
+        if (!proxyAuthorization) proxyAuthorization = String(value);
+      } else {
+        targetHeaderEntries.push([key, value]);
+      }
+    }
+    const targetHeaders = Object.fromEntries(targetHeaderEntries);
+    const proxyHeaders = proxyAuthorization
+      ? { ...targetHeaders, "proxy-authorization": proxyAuthorization }
+      : targetHeaders;
     const body = options.body != null ? options.body : null;
     const signal = options.signal;
     const timeoutMs = Number(options.timeoutMs);
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let requestSent = false;
       let sock = null;
       let timer = null;
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
@@ -357,12 +556,15 @@ export function createProxyFetch(proxyUrl) {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         try { sock?.destroy(); } catch { /* 忽略 */ }
-        reject(error instanceof Error ? error : new Error(String(error)));
+        const normalized = error instanceof Error ? error : new Error(String(error));
+        if (requestSent) normalized.proxyRequestSent = true;
+        reject(normalized);
       };
 
       const onAbort = () => {
-        const error = new Error("The operation was aborted.");
+        const error = new Error("The operation is aborted.");
         error.name = "AbortError";
         fail(error);
       };
@@ -376,67 +578,89 @@ export function createProxyFetch(proxyUrl) {
       const dbg = (...a) => {
         if (process.env.ORCATERM_PROXY_DEBUG) console.error("[proxy-fetch]", Date.now() - t0dbg, "ms", ...a);
       };
+      const succeed = (response) => {
+        if (timer) clearTimeout(timer);
+        resolve(response);
+      };
+
+      const sendTargetTlsRequest = (tunnel) => {
+        let tlsSock;
+        try {
+          const targetHost = target.hostname.startsWith("[") && target.hostname.endsWith("]")
+            ? target.hostname.slice(1, -1)
+            : target.hostname;
+          const targetIsIp = net.isIP(targetHost) !== 0;
+          tlsSock = tls.connect({
+            socket: tunnel,
+            host: targetHost,
+            servername: targetIsIp ? undefined : targetHost,
+            checkServerIdentity: tls.checkServerIdentity,
+          });
+        } catch (error) {
+          fail(error);
+          return;
+        }
+        tlsSock.once("error", (e) => {
+          dbg("tls error:", e.message, "code=", e.code);
+          fail(e);
+        });
+        tlsSock.once("secureConnect", () => {
+          dbg("tls secureConnect proto=", tlsSock.protocol);
+          if (settled) return;
+          sendRequest(
+            tlsSock, target, method, targetHeaders, body, false,
+            succeed,
+            fail,
+            () => { requestSent = true; },
+          );
+        });
+      };
+
+      const sendProxyRequest = (proxySock) => {
+        if (settled) return;
+        if (!useTls) {
+          dbg("proxy request (absolute-form)");
+          sendRequest(
+            proxySock, target, method, proxyHeaders, body, true,
+            succeed,
+            fail,
+            () => { requestSent = true; },
+          );
+          return;
+        }
+        dbg("CONNECT sent to", `${target.hostname}:${target.port || 443}`);
+        sendConnectRequest(proxySock, target, proxyAuthorization, dbg, fail, () => sendTargetTlsRequest(proxySock));
+      };
 
       sock = net.connect(proxyPort, proxyHost);
       dbg("connect to", proxyHost, proxyPort);
       sock.once("error", (e) => fail(e));
-
-      sock.on("connect", () => {
-        if (!useTls) {
-          dbg("connect ok (http)");
-          sendRequest(sock, target, method, Object.fromEntries(headers), body, true, (r) => { if (timer) clearTimeout(timer); resolve(r); }, fail);
+      sock.once("connect", () => {
+        if (!proxyTls) {
+          dbg("connect ok (http proxy)");
+          sendProxyRequest(sock);
           return;
         }
-
-        // CONNECT 隧道。目标必须带显式端口：mihomo/Clash 按 domain+port 匹配规则，
-        // 省略端口的 CONNECT（如 "CONNECT orcaterm.com"）会落进兜底 DIRECT，
-        // 在 fake-ip 环境里直连必挂。
-        const connectTarget = `${target.hostname}:${target.port || (useTls ? 443 : 80)}`;
-        sock.write(`CONNECT ${connectTarget} HTTP/1.1\r\nhost: ${connectTarget}\r\nproxy-connection: keep-alive\r\n\r\n`);
-        dbg("CONNECT sent to", connectTarget);
-
-        // 逐字节拉取，只消费到 CONNECT 头的结尾（\r\n\r\n）为止。多出来的字节
-        // （同段到达的 TLS ServerHello）必须留在 socket 内部缓冲里交给 TLS 层——
-        // 一旦用 sock.read()（不限量）把整段读走再丢掉，握手就废了。
-        let head = "";
-        const onReadable = () => {
-          if (settled) return;
-          let byte;
-          while ((byte = sock.read(1)) !== null) {
-            head += String.fromCharCode(byte[0]);
-            if (head.length >= 4 && head.slice(-4) === "\r\n\r\n") {
-              const statusLine = head.split("\r\n")[0];
-              head = "";
-              sock.removeListener("readable", onReadable);
-              dbg("CONNECT head:", statusLine);
-              if (!/HTTP\/1\.\d\s2\d\d/.test(statusLine)) {
-                fail(new Error(`代理 CONNECT 被拒绝：${statusLine}`));
-                return;
-              }
-              // 升级到 TLS。已读走的部分只有 CONNECT 头；后续字节仍在 socket 缓冲，
-              // tls.connect({ socket }) 会接手。
-              const tlsSock = tls.connect({
-                socket: sock,
-                servername: target.hostname,
-              });
-              tlsSock.once("error", (e) => {
-                dbg("tls error:", e.message, "authorized=", e.code);
-                fail(e);
-              });
-              tlsSock.once("secureConnect", () => {
-                dbg("tls secureConnect proto=", tlsSock.protocol);
-                if (settled) return;
-                sendRequest(
-                  tlsSock, target, method, Object.fromEntries(headers), body, false,
-                  (r) => { if (timer) clearTimeout(timer); resolve(r); },
-                  fail,
-                );
-              });
-              return;
-            }
-          }
-        };
-        sock.on("readable", onReadable);
+        let tlsSock;
+        try {
+          tlsSock = tls.connect({
+            socket: sock,
+            host: proxyHost,
+            servername: net.isIP(proxyHost) ? undefined : proxyHost,
+            checkServerIdentity: tls.checkServerIdentity,
+          });
+        } catch (error) {
+          fail(error);
+          return;
+        }
+        tlsSock.once("error", (e) => {
+          dbg("proxy tls error:", e.message, "code=", e.code);
+          fail(e);
+        });
+        tlsSock.once("secureConnect", () => {
+          dbg("proxy tls secureConnect proto=", tlsSock.protocol);
+          sendProxyRequest(tlsSock);
+        });
       });
     });
   };
@@ -449,26 +673,40 @@ export function _resetProxyCache() {
 
 // ---------------- 代理通道可用性（auto/显式代理失败时自动降级直连用） ----------------
 
-/** 通道级错误的特征：代理本身连不上 / CONNECT 被拒 / 隧道中途断了。
+/** 通道级错误的特征：代理本身连不上 / 非认证类 CONNECT 被拒 / 隧道中途断了。
  *  这类错误值得降级直连；HTTP 层失败（Response 已返回）与用户中止不算。 */
 const PROXY_TRANSPORT_CODES = new Set([
   "ECONNREFUSED",
   "ECONNRESET",
+  "ECONNABORTED",
   "ETIMEDOUT",
   "EAI_AGAIN",
+  "ENOTFOUND",
   "ENETUNREACH",
   "EHOSTUNREACH",
   "ENETDOWN",
   "EPIPE",
   "EPROTO",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "CERT_HAS_EXPIRED",
+  "ERR_SSL_WRONG_VERSION_NUMBER",
 ]);
 
 /** 判断一次代理请求的错误是否属于「代理通道本身不可用」——值得降级直连。 */
 export function isProxyTransportError(error) {
-  if (!error || error.name === "AbortError") return false;
-  if (PROXY_TRANSPORT_CODES.has(String(error.code || ""))) return true;
+  if (!error || error.name === "AbortError" || error.proxyRequestSent) return false;
   const msg = String(error.message || "");
-  return /代理 CONNECT 被拒绝|连接在响应头前关闭|wrong version number|self[- ]signed|certificate|handshake/i.test(msg);
+  if (
+    error.code === "ERR_PROXY_AUTHENTICATION" ||
+    /代理 CONNECT 被拒绝：HTTP\/1\.\d (?:401|403|407)(?:\s|$)/i.test(msg)
+  ) {
+    return false; // 代理认证/授权失败不是通道故障，不能改走直连
+  }
+  if (PROXY_TRANSPORT_CODES.has(String(error.code || ""))) return true;
+  return /代理 CONNECT|连接在(?: CONNECT)?响应头前关闭|wrong version number|self[- ]signed|certificate|handshake|unable to verify|\b(?:tls|ssl)\b/i.test(msg);
 }
 
 /** 把网络错误（含 undici 包一层的 "fetch failed" / AggregateError）压成人读一句话。 */
@@ -484,28 +722,47 @@ export function describeNetError(error) {
   return msg || code || "网络错误";
 }
 
-/** TCP 探测代理端口是否可达（面板诊断用；连不上时返回拒绝原因）。 */
+/** 探测代理通道是否可达；HTTPS 代理必须完成 TLS 握手（面板诊断用）。 */
 export function probeProxy(proxyUrl, { timeoutMs = 1500 } = {}) {
-  let p;
+  let proxy;
   try {
-    p = new URL(normalizeProxyUrl(proxyUrl));
+    proxy = parseProxyUrl(proxyUrl);
   } catch {
     return Promise.resolve({ ok: false, error: "代理地址非法" });
   }
-  const host = p.hostname || "127.0.0.1";
-  const port = p.port ? Number(p.port) : 80;
   return new Promise((resolve) => {
     let sock = null;
     let settled = false;
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       try { sock?.destroy(); } catch { /* 忽略 */ }
       resolve(result);
     };
-    sock = net.connect(port, host);
+    try {
+      sock = net.connect(proxy.port, proxy.hostname);
+    } catch (error) {
+      return resolve({ ok: false, error: describeNetError(error) });
+    }
     const timer = setTimeout(() => finish({ ok: false, error: `timeout（${Math.round(Number(timeoutMs) / 1000)}s）` }), Number(timeoutMs) || 1500);
-    sock.once("connect", () => { clearTimeout(timer); finish({ ok: true, error: null }); });
-    sock.once("error", (e) => { clearTimeout(timer); finish({ ok: false, error: describeNetError(e) }); });
+    sock.once("error", (e) => finish({ ok: false, error: describeNetError(e) }));
+    sock.once("connect", () => {
+      if (proxy.protocol !== "https") return finish({ ok: true, error: null });
+      let tlsSock;
+      try {
+        tlsSock = tls.connect({
+          socket: sock,
+          host: proxy.hostname,
+          servername: net.isIP(proxy.hostname) ? undefined : proxy.hostname,
+          checkServerIdentity: tls.checkServerIdentity,
+        });
+      } catch (error) {
+        finish({ ok: false, error: describeNetError(error) });
+        return;
+      }
+      tlsSock.once("error", (e) => finish({ ok: false, error: describeNetError(e) }));
+      tlsSock.once("secureConnect", () => finish({ ok: true, error: null }));
+    });
   });
 }

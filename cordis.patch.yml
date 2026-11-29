@@ -4,13 +4,13 @@
       config:
         # ============ 认证 ============
         # 凭证来源：
-        #   auto    —— 候选链依次尝试：手动 session → data.bin OAuth（带 refresh，
-        #              自动跟上 2 小时轮换，无需重新登录）→ CDP 活 token（救援通道：
-        #              data.bin 的 refresh token 失效时，由运行中桌面端的最新 token 顶上）
-        #              → 桌面 session → 磁盘 session；任一来源失败自动顺延到下一个
-        #   desktop —— 只用桌面端：data.bin OAuth 优先，CDP 活 token 兜底
+        #   auto    —— 候选链依次尝试：显式 session → CDP 活 token → data.bin OAuth
+        #              → 桌面 session / console → 磁盘 session；任一来源失败自动顺延到下一个
+        #   desktop —— 只用桌面端：CDP 活 token 优先，data.bin OAuth 兜底
         #   session —— 只用 __Secure-ot_session（orcaterm.ai 网页）
         #   console —— 只用 uin + skey（腾讯云控制台 Cookie）
+        # data.bin 的 refresh token 多为桌面端加密密文，插件不能解密，也无法靠它自动续期；
+        # CDP 读取的是桌面端当前活 token，是桌面认证的主路径。
         authMode: "auto"
 
         # 是否允许自动读取本机桌面端登录态（默认开启）。
@@ -18,15 +18,16 @@
         # 并尝试经 WebView2 调试端口读取运行中桌面端的活 token ——
         # 活 token 是「零重登录」的关键：桌面端每 2 小时轮换 access token，
         # 只要调试端口开着，插件重读 CDP 即可自动跟上（不需要重新登录）。
+        # CDP 与「启动 OrcaTerm」一键启动当前主要支持 Windows WebView2；
+        # 其他平台可使用手动 session / console，或复用已打开的 CDP 端口。
         # 调试端口怎么开：设置面板点「启动 OrcaTerm」一键拉起（见 cdpPort / orcatermExe，
         # 自动检测安装位置、逐个变体尝试直到端口开起来；环境变量只传插件自己
-        # spawn 的子进程，不写系统/用户环境）。或沿用
-        # refs/orcaterm_proxy/start-orcaterm.ps1 的手工方式。
+        # spawn 的子进程，不写系统/用户环境）。手动复用 CDP 与排错步骤见 README。
         # 关闭后 CDP 活 token 与 data.bin 探测一并禁用。
         desktopAuth: true
 
         # CDP 调试端口（读运行中桌面端的活 token + 面板「启动 OrcaTerm」用它拉起）。
-        # 面板可改；环境变量 ORCATERM_CDP_PORT 优先级更高（运维覆盖用）。默认 9223。
+        # 必须是 1..65535 的整数；面板可改，环境变量 ORCATERM_CDP_PORT 优先级更高。默认 9223。
         cdpPort: 9223
 
         # 【会话安全，不可配置关闭】一键启动的行为边界（launch-cdp.js）：
@@ -46,8 +47,8 @@
         #   7. 启动成功后必须清掉插件内存里的旧 token，并实测新实例能否读到有效活 token；
         #      读不到就把 warning 如实回给面板（不得声称「无需重新登录」），
         #      避免「显示启动成功、随后请求全部失败」的假成功；
-        #   8. 续期若轮换 refresh token，必须回写源 data.bin（只改 token 相关键、保留其余字段），
-        #      否则桌面端仍持旧 refresh token，下次刷新失败会掉登录。
+        #   8. 桌面探测与读取默认只读；若 OAuth 续期轮换 refresh token，则会尝试回写源
+        #      data.bin（只改 token 相关键、保留其余字段），避免桌面端继续持旧刷新凭据。
 
         # OrcaTerm 桌面端 exe 路径。「启动」按钮用它定位安装位置。
         # 留空 = 自动检测（Windows 注册表卸载键，含 OrcaTerm Global 变体；
@@ -56,7 +57,7 @@
 
         # 手动凭证（authMode=session 时必填）。
         # 填 __Secure-ot_session 的值，或整条 Cookie 请求头。
-        # 落盘位置 ~/.dsh/orcaterm-cookie.txt
+        # 落盘位置 $DSH_HOME/orcaterm-cookie.txt（DSH_HOME 默认 ~/.dsh）
         cookie: ""
 
         # 控制台凭证（authMode=console 时必填）。
@@ -64,8 +65,9 @@
         skey: ""
 
         # ============ 模型 ============
-        # 默认模型（未显式选择时使用）
+        # 默认模型（未显式选择时使用，必须是非空模型 id 字符串）
         model: "TokenHub/deepseek-v4.1-flash"
+        # 推理强度：low / medium / high
         reasoningEffort: "high"
 
         # 是否显示模型思考过程（映射为 DSH 的 reasoning 块）。默认 true。
@@ -79,18 +81,35 @@
         # 注意 GLM 5.3 / Hunyuan 3 无视觉能力，插件会自动丢弃图片。
         enableImages: true
 
-        # 失败重试次数（仅对网络错误、429、5xx 生效；401/403 属凭证问题不重试）
+        # 失败重试次数（非负整数；仅对网络错误、429、5xx 生效，401/403 不重试）
         maxRetries: 2
 
         # 备用模型：主模型彻底失败时自动切换。留空表示不降级。
         fallbackModel: ""
 
-        # 等待上游响应头的超时（毫秒）。只覆盖「发请求 → 拿到响应头」，
-        # 不会截断流式输出，长回答不受影响。
+        # 等待上游响应头的超时（毫秒，正整数）。只覆盖「发请求 → 拿到响应头」，
+        # 不限制持续输出的 SSE 正文；流读取的空闲等待由 streamIdleTimeoutMs 单独控制。
         connectTimeoutMs: 60000
 
-        # 超长会话裁剪：历史字符数超过此值时，自动丢弃最老的对话。设为 0 关闭裁剪。
-        contextTrimChars: 200000
+        # 单条 SSE 流的软预算（毫秒，非负整数，0 = 不限制），默认 240000。
+        # 到点时若距最后一次活动仍在活跃窗口内会自动续期（每次 +50%），
+        # 续期累计受 streamHardTimeoutMs 约束，只有硬顶耗尽才按总超时收口。
+        streamTotalTimeoutMs: 240000
+
+        # SSE 空闲预算（毫秒，非负整数，0 = 不限制）：多久没有任何字节到达算超时，
+        # 与响应头超时彻底解耦。默认 120000。
+        streamIdleTimeoutMs: 120000
+
+        # 软预算续期的累计硬顶（毫秒，非负整数，0 = 不限制）。默认 1800000。
+        streamHardTimeoutMs: 1800000
+
+        # 标题辅助请求的独立超时（毫秒，正整数），不影响用户等待正文。
+        titleTimeoutMs: 15000
+
+        # 超长会话裁剪：历史字符数超过此值时，自动丢弃最老的对话。
+        # 必须是非负整数；设为 0 关闭裁剪（默认 0，即不裁剪：长会话交给宿主
+        # compaction 处理，避免插件层过早丢历史）。
+        contextTrimChars: 0
 
         # ============ 网络 ============
         # 上游请求（chat / token 续期 / cgi）的出站代理。
@@ -100,14 +119,18 @@
         #            环境变量 ORCATERM_PROXY 可覆盖（设 "none" 强制直连）
         #   none  —— 强制直连
         #   http://127.0.0.1:7897 —— 指定代理
-        # 代理通道本身连不上（软件没开 / 端口变了）时，插件会自动降级直连
-        # 并标记 5 分钟不再尝试该代理；直连也失败时错误信息会同时说明两边。
+        # auto 探测到的系统代理发生传输失败时，可自动降级直连，并标记 5 分钟
+        # 不再尝试该代理；直连也失败时错误信息会同时说明两边。
+        # 显式 URL（包括 auto 下 ORCATERM_PROXY 覆盖）默认 fail-closed，
+        # 不会在代理传输失败后静默绕过代理改走直连。
         proxy: "auto"
 
         # 已停用的模型 id 列表（在设置面板里点「停用」会写回这里）。
         disabledModels: []
 
         # 模型上下文窗口（token），上报给 DSH 的 compaction 系统用于算压缩阈值。
-        # 默认按 OrcaTerm 底层模型保守取 128K；若你确认某模型窗口更大（如 1M），
-        # 可调高以减少提前压缩。值必须为正整数。
-        contextWindow: 131072
+        # 默认 262144：阈值落在约 21 万 token，会话变长时宿主压缩能真正触发；
+        # 报成 1M 会让阈值高达约 84 万 token，多数会话永远到不了，宿主压缩形同虚设。
+        # 上游 ACP 信封服务端容量为 256k~1M 档，真正约束是底层模型窗口，需要更大值再调高。
+        # 值必须为正整数。
+        contextWindow: 262144

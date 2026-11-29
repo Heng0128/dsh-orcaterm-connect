@@ -12,8 +12,33 @@
  * 解析失败）都返回 null，绝不抛异常。
  */
 
-/** tauri.localhost 页面地址前缀。 */
+/** 只接受精确的 tauri 页面 origin，不接受前缀相似域名、HTTPS 或其它端口。 */
 const TAURI_ORIGIN = "http://tauri.localhost";
+
+function isTauriPageUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.origin === TAURI_ORIGIN && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || "").replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "::1";
+}
+
+function isExpectedDebuggerUrl(value, port) {
+  try {
+    const url = new URL(value);
+    const effectivePort = Number(url.port || (url.protocol === "ws:" ? 80 : url.protocol === "wss:" ? 443 : 0));
+    return url.protocol === "ws:" && !url.username && !url.password &&
+      isLoopbackHostname(url.hostname) && effectivePort === port;
+  } catch {
+    return false;
+  }
+}
 
 /** 读取 localStorage 里 __tauri_cookies__ 的表达式（返回字符串或 null）。 */
 const READ_COOKIES_EXPRESSION =
@@ -26,16 +51,18 @@ function base64UrlDecode(input) {
   return Buffer.from(padded, "base64").toString("utf8");
 }
 
-/** 解析 JWT 的 exp（epoch 秒），失败返回 0。 */
+/** 解析 JWT 的 exp（epoch 秒）；非 JWT、解析失败或已过期返回 null。 */
 function jwtExp(token) {
   try {
-    const payload = String(token ?? "").split(".")[1];
-    if (!payload) return 0;
-    const data = JSON.parse(base64UrlDecode(payload));
+    const parts = String(token ?? "").split(".");
+    if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return null;
+    const data = JSON.parse(base64UrlDecode(parts[1]));
     const exp = Number(data?.exp);
-    return Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : 0;
+    if (!Number.isFinite(exp) || exp <= 0) return null;
+    const expSeconds = Math.floor(exp);
+    return expSeconds > Math.floor(Date.now() / 1000) ? expSeconds : null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
@@ -44,7 +71,7 @@ function jwtExp(token) {
  *
  * @param {string} raw localStorage 里 __tauri_cookies__ 的原始字符串。
  * @returns {{ token: string, userId: string, uin: string, exp: number } | null}
- *   成功返回 token/userId/uin/exp；内容为空、非法 JSON、缺 ot_session 时返回 null。
+ *   成功返回 token/userId/uin/exp；内容为空、非法 JSON、缺 ot_session、非法或过期 JWT 时返回 null。
  */
 export function parseTauriCookies(raw) {
   try {
@@ -54,13 +81,15 @@ export function parseTauriCookies(raw) {
     if (!parsed || typeof parsed !== "object") return null;
     const token = parsed?.ot_session?.value;
     if (typeof token !== "string" || !token) return null;
+    const exp = jwtExp(token);
+    if (exp == null) return null;
     const userId = parsed?.userId?.value;
     const uin = parsed?.uin?.value;
     return {
       token,
       userId: userId == null ? "" : String(userId),
       uin: uin == null ? "" : String(uin),
-      exp: jwtExp(token),
+      exp,
     };
   } catch {
     return null;
@@ -76,7 +105,7 @@ function fetchJson(url, timeoutMs) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    fetch(url, { signal: controller.signal, headers: { accept: "application/json" } })
+    fetch(url, { signal: controller.signal, headers: { accept: "application/json" }, redirect: "error" })
       .then(async (res) => {
         if (!res.ok) {
           resolve(null);
@@ -91,6 +120,7 @@ function fetchJson(url, timeoutMs) {
 
 /**
  * 通过 WebSocket 连上 CDP 页面，发一次 Runtime.evaluate 并等回包。
+ * wsUrl 必须由调用方验证为同端口 loopback 地址。
  *
  * @param {string} wsUrl webSocketDebuggerUrl。
  * @param {number} timeoutMs 该步的超时（毫秒）。
@@ -162,6 +192,10 @@ function evaluateOnPage(wsUrl, timeoutMs) {
  * @param {{ port?: number, timeoutMs?: number }} [options]
  * @param {number} [options.port=9223] CDP 调试端口。
  * @param {number} [options.timeoutMs=4000] 整体超时（毫秒），覆盖 fetch 与 WebSocket。
+ * 安全边界：这里只验证页面 origin 与 WebSocket 的 loopback/同端口约束，不验证
+ * CDP 进程身份，也不验证 JWT 签名。能控制该调试端口的本地进程仍可注入 token；
+ * 返回凭证不应被描述为“已认证”或“签名可信”。
+ *
  * @returns {Promise<{ mode: "oauth", token: string, refreshToken: string, exp: number,
  *   userId: string, accountType: string, loginMethod: "oauth", source: string } | null>}
  *   成功返回归一化凭证；端口未开/页面不匹配/超时/解析失败均返回 null。
@@ -182,9 +216,8 @@ export async function harvestDesktopLiveToken({ port = 9223, timeoutMs = 4000 } 
     const page = pages.find(
       (item) =>
         item &&
-        typeof item.url === "string" &&
-        item.url.startsWith(TAURI_ORIGIN) &&
-        typeof item.webSocketDebuggerUrl === "string",
+        isTauriPageUrl(item.url) &&
+        isExpectedDebuggerUrl(item.webSocketDebuggerUrl, portNum),
     );
     if (!page) return null;
 

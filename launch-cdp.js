@@ -14,19 +14,25 @@
  *
  * 会话安全原则（本文件所有进程操作的前提）：
  * - 只读 + 只启动进程，不修改 OrcaTerm 的任何文件；
- * - **绝不按进程名批量 kill**：taskkill /IM 会把用户正在用的同名实例一起杀掉，
- *   表现就是应用内「会话已断开」。需要关停时只按 PID 精确操作，并校验
- *   PID 对应的 exe 与预期一致（防 PID 复用）；
+ * - 自动流程**绝不按进程名批量 kill**：taskkill /IM 会把用户正在用的同名实例
+ *   一起杀掉，表现就是应用内「会话已断开」；
+ * - 启动必须经 `cmd /c start "" "<exe>"`：直接 spawn（detached + stdio:"ignore"）
+ *   拉起的进程没有可用的控制台，OrcaTerm 内的本地终端用 ConPTY 起 pty 时会立刻
+ *   失败，界面表现为「您的会话已断开」；`start` 会像双击图标那样给它一个独立控制台；
+ * - 本次拉起的归属：`cmd` 外壳的 child.pid 是 cmd 自己（毫秒级退出），因此改用
+ *   「启动前后 PID 差集 + exe 路径 + CIM CreationDate」三重校验认定真实进程，
+ *   只对认定归属的 PID 调 killOrcaTermPids 精确关停；无法证明所有权的进程一律放过；
  * - **已有实例在跑时不再 spawn**：调试端口只在进程启动时生效，运行中的实例
  *   无法原地补开；再拉一个同变体实例只会让两个进程抢同一份 WebView2 用户数据
  *   目录（cookie / LevelDB 被锁），同样会掉线；
  * - 「关闭并重启」必须带 confirmRestart（面板二次确认）才执行；
- * - spawn 时对子进程环境做白名单收敛，剔除宿主（DSH/Node）的 WEBVIEW2_*、
- *   *_PROXY、NODE_* 等变量，避免污染桌面端自己的 WebView2 数据目录与网络栈。
+ * - 启动调用串行化，避免并发请求在「检查已有实例 → spawn → 清理」之间穿插；
+ * - 子进程环境使用明确白名单，保留 Windows/WebView2 运行所需变量，但不继承
+ *   宿主里的云/AI 凭证、代理、NODE_* 或会污染 WebView2 用户数据目录的变量。
  */
 import { spawn, execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, win32 } from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 
@@ -37,6 +43,12 @@ export const CDP_ENV_KEY = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** 非法/非正预算归一为 1ms，避免无预算继续执行进程操作。 */
+function normalizeTimeoutMs(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? Math.max(1, Math.ceil(ms)) : 1;
+}
+
 /** 校验端口并生成启动参数。 */
 export function buildCdpArgs(port) {
   const p = Number(port);
@@ -46,44 +58,72 @@ export function buildCdpArgs(port) {
   return `--remote-debugging-port=${p}`;
 }
 
-/** 从宿主进程环境里剔除的前缀（大小写不敏感）。 */
-const ENV_STRIP_PREFIXES = ["WEBVIEW2_", "NODE_", "ELECTRON_", "NPM_", "ORCATERM_", "DSH_", "MARVIS_"];
-
-/** 从宿主进程环境里剔除的确切变量名（出站代理类）。 */
-const ENV_STRIP_EXACT = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+/**
+ * 子进程环境白名单（Windows 环境变量名大小写不敏感，统一输出大写）。
+ *
+ * 只保留系统目录、用户/安装目录、基础处理器信息和 WebView2 运行时定位所需变量。
+ * 尤其不继承 WEBVIEW2_USER_DATA_FOLDER / WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS：
+ * 前者会让桌面端抢用另一份 cookie/LevelDB，后者由本插件按端口重写。
+ * 云/AI API key、代理、NODE_*、DSH_* 等变量均因不在白名单而自动剔除。
+ */
+const CHILD_ENV_ALLOWLIST = new Set([
+  "ALLUSERSPROFILE",
+  "APPDATA",
+  "COMMONPROGRAMFILES",
+  "COMMONPROGRAMFILES(X86)",
+  "COMMONPROGRAMW6432",
+  "COMSPEC",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "LOCALAPPDATA",
+  "NUMBER_OF_PROCESSORS",
+  "OS",
+  "PATHEXT",
+  "PATH",
+  "PROCESSOR_ARCHITECTURE",
+  "PROCESSOR_IDENTIFIER",
+  "PROCESSOR_LEVEL",
+  "PROCESSOR_REVISION",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMW6432",
+  "PUBLIC",
+  "SYSTEMDRIVE",
+  "SYSTEMROOT",
+  "TEMP",
+  "TMP",
+  "USERNAME",
+  "USERPROFILE",
+  "WINDIR",
+  "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+  "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
+]);
 
 /**
  * 构造 OrcaTerm 子进程的环境变量。
  *
- * 关键点：**不能**直接 `{ ...process.env }` 全量继承。宿主的这些变量会把桌面端
- * 带进不一致的状态：
- * - `WEBVIEW2_USER_DATA_FOLDER` / `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`：
- *   会让 WebView2 使用另一个用户数据目录，与用户已经开着的实例抢同一份 cookie /
- *   LevelDB 锁，登录态与会话都可能直接失效；
- * - `*_PROXY`：那是宿主 Node 出站请求的通道，塞给桌面端只会让它的网络栈异常；
- * - `NODE_*` / `ELECTRON_*` / `ORCATERM_*`：对 Tauri 应用无意义，纯副作用。
+ * 采用明确白名单，而不是「继承后删几个前缀」：未知变量默认不传给桌面端，
+ * 避免把宿主的云/AI API key 等凭证泄露给子进程。CDP 参数最后统一注入。
  *
  * @param {number} port CDP 端口。
  * @param {NodeJS.ProcessEnv} [source] 源环境（默认 process.env，便于测试注入）。
  * @returns {{ env: Record<string, string>, stripped: string[] }}
  */
 export function buildChildEnv(port, source = process.env) {
+  const cdpArgs = buildCdpArgs(port);
   const env = {};
   const stripped = [];
   for (const [key, value] of Object.entries(source ?? {})) {
     if (value === undefined) continue;
     const upper = String(key).toUpperCase();
-    const denied =
-      ENV_STRIP_PREFIXES.some((prefix) => upper.startsWith(prefix)) ||
-      ENV_STRIP_EXACT.includes(upper) ||
-      upper.endsWith("_PROXY");
-    if (denied) {
+    if (!CHILD_ENV_ALLOWLIST.has(upper)) {
       stripped.push(key);
       continue;
     }
-    env[key] = value;
+    env[upper] = String(value);
   }
-  env[CDP_ENV_KEY] = buildCdpArgs(port);
+  env[CDP_ENV_KEY] = cdpArgs;
   return { env, stripped: stripped.sort() };
 }
 
@@ -164,14 +204,20 @@ export async function findOrcaTermInstallations({ timeoutMs = 10000 } = {}) {
   const seen = new Set();
   for (const row of rows) {
     const exe = parseExeFromIcon(row?.DisplayIcon);
-    if (!exe || !existsSync(exe)) continue;
-    const key = exe.toLowerCase();
+    if (!exe) continue;
+    let canonical;
+    try {
+      canonical = validateOrcaTermTarget(exe);
+    } catch {
+      continue; // 注册表里的 UNC/device/reparse/非 exe 路径不进入候选，也不做 stat
+    }
+    const key = canonical.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     found.push({
-      path: exe,
-      name: basename(exe),
-      variant: variantOfExe(exe),
+      path: canonical,
+      name: basename(canonical),
+      variant: variantOfExe(canonical),
       from: typeof row?.DisplayName === "string" ? row.DisplayName : "registry",
     });
   }
@@ -179,30 +225,65 @@ export async function findOrcaTermInstallations({ timeoutMs = 10000 } = {}) {
   return found;
 }
 
-/**
- * 列出正在运行的 OrcaTerm 进程（tasklist，快、无 PowerShell 依赖）。
- *
- * @returns {Promise<Array<{ pid: number, name: string }>>}
- */
-export async function listRunningOrcaTerm({ timeoutMs = 8000 } = {}) {
+// /NH /FO CSV 的完整输出固定为 name,pid,session,process,memory 五列。
+// 非严格兼容路径仍接受旧的两列注入输出；严格路径只接受完整五列。
+const TASKLIST_ROW = /^\s*"([^"]+)","(\d+)"(?:,"(?:[^"]|"")*","(?:[^"]|"")*","(?:[^"]|"")*")?\s*$/;
+const TASKLIST_ROW_STRICT = /^\s*"([^"]+)","(\d+)","(?:[^"]|"")*","(?:[^"]|"")*","(?:[^"]|"")*"\s*$/;
+
+async function queryTasklistProcesses({ timeoutMs = 8000, throwOnError = false, execFileImpl = execFileAsync } = {}) {
   if (process.platform !== "win32") return [];
   let stdout = "";
+  let stderr = "";
   try {
-    ({ stdout } = await execFileAsync("tasklist", ["/NH", "/FO", "CSV"], {
+    ({ stdout, stderr } = await execFileImpl("tasklist", ["/NH", "/FO", "CSV"], {
       timeout: timeoutMs,
       windowsHide: true,
     }));
-  } catch {
+  } catch (error) {
+    if (throwOnError) throw error;
     return [];
   }
+  if (throwOnError && String(stderr ?? "").trim()) {
+    throw new Error(`tasklist 返回异常输出：${String(stderr).trim()}`);
+  }
+
   const procs = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    const m = /^\s*"([^"]+\.exe)","(\d+)"/i.exec(line);
-    if (!m) continue;
-    if (!/orcaterm/i.test(m[1])) continue;
+  const rowPattern = throwOnError ? TASKLIST_ROW_STRICT : TASKLIST_ROW;
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const m = rowPattern.exec(line);
+    if (!m) {
+      if (throwOnError) {
+        throw new Error("tasklist 输出为空或格式异常，无法确认 OrcaTerm 进程状态");
+      }
+      continue;
+    }
     procs.push({ pid: Number(m[2]), name: m[1] });
   }
+  if (throwOnError && procs.length === 0) {
+    throw new Error("tasklist 输出为空或格式异常，无法确认 OrcaTerm 进程状态");
+  }
   return procs;
+}
+
+/**
+ * 列出正在运行的 OrcaTerm 进程（tasklist，快、无 PowerShell 依赖）。
+ *
+ * @param {{ timeoutMs?: number, throwOnError?: boolean, execFileImpl?: Function }} [options]
+ * @param {boolean} [options.throwOnError=false] 查询失败时抛错；默认保持尽力而为的兼容行为。
+ * @param {Function} [options.execFileImpl] 可注入的执行器，默认使用系统 tasklist。
+ * @returns {Promise<Array<{ pid: number, name: string }>>}
+ */
+export async function listRunningOrcaTerm(options = {}) {
+  const procs = await queryTasklistProcesses(options);
+  return procs.filter((proc) => /orcaterm/i.test(proc.name) && /\.exe$/i.test(proc.name));
+}
+
+/** 用 tasklist 的全量合法输出核对指定 PID；PID 即使已复用给别的程序也按仍存在处理。 */
+async function listTasklistPids(pids, { timeoutMs = 8000, throwOnError = false, execFileImpl = execFileAsync } = {}) {
+  const wanted = new Set(pids);
+  const procs = await queryTasklistProcesses({ timeoutMs, throwOnError, execFileImpl });
+  return procs.filter((proc) => wanted.has(proc.pid));
 }
 
 const CIM_QUERY =
@@ -239,34 +320,62 @@ export async function runningOrcaTermPaths({ timeoutMs = 10000 } = {}) {
 const pidInfoQuery = (pids) =>
   "Get-CimInstance Win32_Process -Filter \"Name like 'OrcaTerm%'\" | " +
   `Where-Object { ${pids.map((pid) => `$_.ProcessId -eq ${Number(pid)}`).join(" -or ")} } | ` +
-  "ForEach-Object { \"$($_.ProcessId)|$($_.Name)|$($_.ExecutablePath)\" }";
+  "ForEach-Object { \"$($_.ProcessId)|$($_.Name)|$($_.ExecutablePath)|$($_.CreationDate.ToUniversalTime().ToString('o'))\" }";
 
 /**
- * 查询指定 PID 的 OrcaTerm 进程详情（pid / name / exe 路径）。
+ * 查询指定 PID 的 OrcaTerm 进程详情（pid / name / exe 路径 / 稳定创建时间）。
  * 用来在执行任何关闭动作前校验「这个 PID 确实还是那个进程」。
  *
+ * 空输出只表示这次 CIM 查询没有返回行，不能单独证明进程已退出；调用方必须另行复核。
+ * 非严格模式继续兼容旧的三列输出；严格模式要求四列且 CreationDate 非空。
+ *
  * @param {number[]} pids
- * @returns {Promise<Array<{ pid: number, name: string, path: string }>>}
+ * @param {{ timeoutMs?: number, throwOnError?: boolean, execFileImpl?: Function }} [options]
+ * @returns {Promise<Array<{ pid: number, name: string, path: string, createdAt: string }>>}
  */
-export async function describeOrcaTermPids(pids, { timeoutMs = 8000 } = {}) {
+export async function describeOrcaTermPids(pids, { timeoutMs = 8000, throwOnError = false, execFileImpl = execFileAsync } = {}) {
   if (process.platform !== "win32") return [];
   const wanted = [...new Set((pids ?? []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))];
   if (wanted.length === 0) return [];
+  const wantedSet = new Set(wanted);
   let stdout = "";
+  let stderr = "";
   try {
-    ({ stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-Command", pidInfoQuery(wanted)], {
+    ({ stdout, stderr } = await execFileImpl("powershell.exe", ["-NoProfile", "-Command", pidInfoQuery(wanted)], {
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 1024 * 1024,
     }));
-  } catch {
+  } catch (error) {
+    if (throwOnError) throw error;
     return [];
   }
+  if (throwOnError && String(stderr ?? "").trim()) {
+    throw new Error(`CIM 查询返回异常输出：${String(stderr).trim()}`);
+  }
+
   const list = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    const [pid, name, path] = line.split("|");
-    if (!name || !/orcaterm/i.test(name)) continue;
-    list.push({ pid: Number(pid) || 0, name, path: String(path ?? "").trim() });
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("|");
+    const pid = Number(parts[0]);
+    const name = String(parts[1] ?? "").trim();
+    const path = String(parts[2] ?? "").trim();
+    const createdAt = String(parts[3] ?? "").trim();
+    const validColumns = parts.length === 3 || (parts.length === 4 && Boolean(createdAt));
+    if (
+      !validColumns ||
+      (throwOnError && parts.length !== 4) ||
+      !/^\d+$/.test(String(parts[0]).trim()) ||
+      !wantedSet.has(pid) ||
+      !/orcaterm/i.test(name)
+    ) {
+      if (throwOnError) {
+        throw new Error("CIM 查询输出格式异常，无法确认目标 PID 的进程状态");
+      }
+      continue;
+    }
+    list.push({ pid, name, path, createdAt });
   }
   return list;
 }
@@ -276,120 +385,507 @@ export async function describeOrcaTermPids(pids, { timeoutMs = 8000 } = {}) {
  *
  * 与 taskkill /IM 的区别（这是「会话已断开」的直接成因）：
  * /IM 按进程名清扫，会把**用户正在使用的同名实例**一起杀掉；本函数只动调用方
- * 明确给出的 PID，且关闭前校验 exe 路径 —— PID 被系统复用给别的程序时直接中止。
+ * 明确给出的 PID。首次快照和每次 taskkill 前都严格复核 exe 路径与 CIM CreationDate，
+ * PID 被复用或创建时间变化时直接中止。
+ *
+ * Stop 命令的空输出不是退出证明；只有严格的 tasklist 五列 CSV 复核确认目标 PID
+ * 均不存在，才把 PID 放入 killed。停止/复核失败或 PID 仍存在都会明确返回失败。
+ * PID 查询与 taskkill 之间仍存在操作系统调度窗口；要句柄级彻底消除该窗口，需要
+ * 能绑定原生进程句柄的实现，本模块不引入平台不兼容依赖。
  *
  * @param {number[]} pids
- * @param {{ expectExe?: string, timeoutMs?: number }} [options]
+ * @param {{ expectExe?: string, timeoutMs?: number, describeProcesses?: typeof describeOrcaTermPids, execFileImpl?: Function }} [options]
  * @returns {Promise<{ ok: boolean, killed: number[], reason?: string }>}
  */
-export async function killOrcaTermPids(pids, { expectExe = "", timeoutMs = 8000 } = {}) {
+export async function killOrcaTermPids(pids, {
+  expectExe = "",
+  timeoutMs = 8000,
+  describeProcesses = describeOrcaTermPids,
+  execFileImpl = execFileAsync,
+} = {}) {
   if (process.platform !== "win32") return { ok: false, killed: [], reason: "仅支持 Windows" };
   const wanted = [...new Set((pids ?? []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))];
   if (wanted.length === 0) return { ok: true, killed: [] };
 
-  const before = await describeOrcaTermPids(wanted);
-  if (before.length === 0) return { ok: true, killed: [] }; // 已经不在运行
+  const deadline = Date.now() + normalizeTimeoutMs(timeoutMs);
+  const remaining = () => Math.max(0, deadline - Date.now());
+  const queryTimeout = () => Math.max(1, remaining());
+  const pathKey = (value) => {
+    const path = String(value ?? "").trim();
+    return path ? win32.normalize(path).toLowerCase() : "";
+  };
+  const expect = pathKey(expectExe);
+  const identityError = (proc, initial = null) => {
+    if (!proc) return "CIM 未返回目标 PID";
+    if (!/orcaterm.*\.exe$/i.test(proc.name)) return `PID ${proc.pid} 的名称不是 OrcaTerm.exe`;
+    if (!proc.createdAt) return `PID ${proc.pid} 缺少稳定创建时间（CIM CreationDate）`;
+    if (initial && proc.createdAt !== initial.createdAt) {
+      return `PID ${proc.pid} 的创建时间已变化（首次 ${initial.createdAt}，当前 ${proc.createdAt}）`;
+    }
+    if (initial && pathKey(proc.path) !== pathKey(initial.path)) {
+      return `PID ${proc.pid} 的 exe 路径已变化（首次 ${initial.path}，当前 ${proc.path}）`;
+    }
+    if (expect && (!proc.path || pathKey(proc.path) !== expect)) {
+      return `PID ${proc.pid} 无法确认 exe 为 ${expectExe}${proc.path ? `（实际 ${proc.path}）` : ""}`;
+    }
+    return "";
+  };
+  const confirmExited = async (targets) => {
+    const unique = [...new Set(targets)];
+    if (unique.length === 0) return { killed: [], still: [], error: null };
+    if (remaining() <= 0) {
+      return { killed: [], still: unique, error: new Error("关闭预算已耗尽，无法严格复核 PID 是否退出") };
+    }
+    try {
+      const still = await listTasklistPids(unique, {
+        throwOnError: true,
+        timeoutMs: queryTimeout(),
+        execFileImpl,
+      });
+      return {
+        killed: unique.filter((pid) => !still.some((proc) => proc.pid === pid)),
+        still,
+        error: null,
+      };
+    } catch (error) {
+      return { killed: [], still: unique, error };
+    }
+  };
+  const failAfterStops = async (targets, reason) => {
+    const verification = await confirmExited(targets);
+    const verificationDetail = verification.error
+      ? `严格复核也失败：${verification.error?.message ?? verification.error}`
+      : verification.still.length > 0
+        ? `严格复核确认 PID ${verification.still.map((proc) => proc.pid).join("、")} 仍存在`
+        : "严格复核确认目标 PID 已退出";
+    return {
+      ok: false,
+      killed: verification.killed,
+      reason: `${reason}；${verificationDetail}`,
+    };
+  };
 
-  const expect = String(expectExe ?? "").trim().toLowerCase();
-  if (expect) {
-    const mismatch = before.find((proc) => proc.path && proc.path.toLowerCase() !== expect);
+  if (remaining() <= 0) return { ok: false, killed: [], reason: "关闭预算已耗尽，已中止关闭" };
+  let before;
+  try {
+    before = await describeProcesses(wanted, { throwOnError: true, timeoutMs: queryTimeout() });
+  } catch (error) {
+    return { ok: false, killed: [], reason: `无法确认目标进程状态，已中止关闭：${error?.message ?? error}` };
+  }
+  if (remaining() <= 0) return { ok: false, killed: [], reason: "关闭预算已耗尽，已中止关闭" };
+
+  const beforeByPid = new Map();
+  for (const proc of before) {
+    if (!wanted.includes(proc.pid)) {
+      return { ok: false, killed: [], reason: `CIM 返回了未请求的 PID ${proc.pid}，已中止关闭` };
+    }
+    if (beforeByPid.has(proc.pid)) {
+      return { ok: false, killed: [], reason: `CIM 重复返回 PID ${proc.pid}，已中止关闭` };
+    }
+    const mismatch = identityError(proc);
+    if (mismatch) return { ok: false, killed: [], reason: `${mismatch}，已中止（防 PID 复用误杀）` };
+    beforeByPid.set(proc.pid, proc);
+  }
+
+  const missing = wanted.filter((pid) => !beforeByPid.has(pid));
+  if (missing.length > 0) {
+    if (remaining() <= 0) return { ok: false, killed: [], reason: "关闭预算已耗尽，已中止关闭" };
+    // CIM 空/部分输出不能单独证明退出；对缺失 PID 用严格 tasklist 独立确认。
+    try {
+      const still = await listTasklistPids(missing, {
+        throwOnError: true,
+        timeoutMs: queryTimeout(),
+        execFileImpl,
+      });
+      if (still.length > 0) {
+        return {
+          ok: false,
+          killed: [],
+          reason: `CIM 未返回目标进程，但 tasklist 仍发现 PID ${still.map((x) => x.pid).join("、")}，已中止关闭`,
+        };
+      }
+    } catch (error) {
+      return { ok: false, killed: [], reason: `无法确认目标进程是否已退出，已中止关闭：${error?.message ?? error}` };
+    }
+    if (before.length === 0) return { ok: true, killed: [] };
+  }
+
+  const stopIssued = [];
+  for (const initial of before) {
+    if (remaining() <= 0) {
+      return failAfterStops(stopIssued, `关闭 PID ${initial.pid} 前预算已耗尽`);
+    }
+    let current;
+    try {
+      // 每个 PID 都在 taskkill 前重新严格查询，不能沿用批量首次快照。
+      current = await describeProcesses([initial.pid], { throwOnError: true, timeoutMs: queryTimeout() });
+    } catch (error) {
+      return failAfterStops(
+        stopIssued,
+        `停止前无法确认 PID ${initial.pid} 身份：${error?.message ?? error}`,
+      );
+    }
+    if (remaining() <= 0) {
+      return failAfterStops(stopIssued, `停止 PID ${initial.pid} 前预算已耗尽`);
+    }
+    const matches = current.filter((proc) => proc.pid === initial.pid);
+    const mismatch = matches.length === 1
+      ? identityError(matches[0], initial)
+      : `PID ${initial.pid} CIM 未返回目标 PID`;
     if (mismatch) {
+      return failAfterStops(stopIssued, `${mismatch}，已中止（防 PID 复用误杀）`);
+    }
+    if (remaining() <= 0) {
+      return failAfterStops(stopIssued, `停止 PID ${initial.pid} 前预算已耗尽`);
+    }
+
+    let stopError = null;
+    try {
+      const { stderr } = await execFileImpl("taskkill", ["/F", "/PID", String(initial.pid)], {
+        timeout: Math.min(5000, queryTimeout()),
+        windowsHide: true,
+      });
+      if (String(stderr ?? "").trim()) throw new Error(String(stderr).trim());
+    } catch (error) {
+      stopError = error;
+    }
+    stopIssued.push(initial.pid);
+    if (stopError) {
+      // 停止命令失败也必须复核；killed 只包含严格确认已退出的 PID。
+      const verification = await confirmExited(stopIssued);
+      const verificationDetail = verification.error
+        ? `严格复核也失败：${verification.error?.message ?? verification.error}`
+        : verification.still.length > 0
+          ? `严格复核确认 PID ${verification.still.map((proc) => proc.pid).join("、")} 仍存在`
+          : "严格复核确认目标 PID 已退出";
       return {
         ok: false,
-        killed: [],
-        reason: `PID ${mismatch.pid} 实际是 ${mismatch.path}，与预期 ${expectExe} 不一致，已中止（防 PID 复用误杀）`,
+        killed: verification.killed,
+        reason: `停止 PID ${initial.pid} 失败：${stopError?.message ?? stopError}；${verificationDetail}`,
       };
     }
   }
 
-  const killed = [];
-  for (const proc of before) {
-    try {
-      await execFileAsync("taskkill", ["/F", "/PID", String(proc.pid)], { timeout: 5000, windowsHide: true });
-      killed.push(proc.pid);
-    } catch {
-      /* 可能刚好自己退出了 */
-    }
-  }
-
-  const started = Date.now();
   for (;;) {
-    const still = await describeOrcaTermPids(wanted);
+    if (remaining() <= 0) {
+      const verification = await confirmExited(wanted);
+      return {
+        ok: false,
+        killed: verification.killed,
+        reason: verification.error?.message ?? `关闭预算已耗尽，这些 PID 仍未退出：${verification.still.map((proc) => proc.pid).join("、")}`,
+      };
+    }
+    let still;
+    try {
+      // 不复用 Stop/CIM 的空输出：tasklist 必须返回完整五列，再按原始目标 PID 核对。
+      still = await listTasklistPids(wanted, { throwOnError: true, timeoutMs: queryTimeout(), execFileImpl });
+    } catch (error) {
+      return { ok: false, killed: [], reason: `关闭后无法确认进程是否退出：${error?.message ?? error}` };
+    }
+    const killed = wanted.filter((pid) => !still.some((proc) => proc.pid === pid));
     if (still.length === 0) return { ok: true, killed };
-    if (Date.now() - started > timeoutMs) {
+    if (remaining() <= 0) {
       return { ok: false, killed, reason: `这些 PID 仍未退出：${still.map((x) => x.pid).join("、")}` };
     }
-    await sleep(400);
+    await sleep(Math.min(400, remaining()));
+    if (remaining() <= 0) {
+      return { ok: false, killed, reason: `这些 PID 仍未退出：${still.map((x) => x.pid).join("、")}` };
+    }
   }
 }
 
+/** 本地盘符绝对路径；刻意排除 UNC、\\?\、\\.\、\??\、\Device\ 等命名空间。 */
+const LOCAL_DRIVE_ABSOLUTE = /^[A-Za-z]:[\\/]/;
+
 /**
- * 用 ShellExecute 等价路径拉起 OrcaTerm（cmd /c start），等价于用户双击快捷方式，
- * 让桌面端拿到独立的交互式控制台。CDP 参数经 env 继承，行为与直接 spawn 一致，
- * 唯一差别是标准句柄来源：这里是有效控制台，不再是 NUL。
- * 注意：cmd 会立刻退出，返回值只用于确认投递成功，pid 不能当作 OrcaTerm 的 PID。
+ * 启动前校验 exe：只接受本地盘符的 canonical 绝对 .exe，且 realpath 后仍是普通文件。
+ *
+ * 返回 realpath 结果供 spawn 使用，避免 spawn 原始链接路径时被替换指向别处；
+ * 原始路径与 canonical 路径不一致（符号链接、junction、短名等）时直接拒绝。
+ */
+export function validateOrcaTermTarget(target) {
+  const value = String(target ?? "").trim();
+  if (!LOCAL_DRIVE_ABSOLUTE.test(value)) {
+    throw new Error("OrcaTerm 路径必须是本地盘符的绝对路径（拒绝 UNC/device 路径）");
+  }
+  if (win32.extname(value).toLowerCase() !== ".exe") {
+    throw new Error("OrcaTerm 目标必须是 .exe 文件");
+  }
+
+  let canonical;
+  try {
+    canonical = realpathSync.native(value);
+  } catch {
+    throw new Error("OrcaTerm 路径不存在或不可访问");
+  }
+  if (!LOCAL_DRIVE_ABSOLUTE.test(canonical) || win32.extname(canonical).toLowerCase() !== ".exe") {
+    throw new Error("OrcaTerm realpath 结果不是本地盘符的绝对 .exe");
+  }
+  if (canonical.toLowerCase() !== win32.normalize(value).toLowerCase()) {
+    throw new Error("OrcaTerm 路径不是 canonical 路径（不接受符号链接、junction 或 reparse 路径）");
+  }
+
+  let stat;
+  try {
+    stat = lstatSync(canonical);
+  } catch {
+    throw new Error("OrcaTerm 路径不存在或不可访问");
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("OrcaTerm 路径不是普通文件");
+  return canonical;
+}
+
+/** 解析 cmd.exe：优先 COMSPEC，回落到 %SystemRoot%\System32\cmd.exe。 */
+function resolveComspec() {
+  const fromEnv = String(process.env.COMSPEC ?? "").trim();
+  if (fromEnv && !fromEnv.includes("\0") && win32.extname(fromEnv).toLowerCase() === ".exe") return fromEnv;
+  const root = String(process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows").trim() || "C:\\Windows";
+  return win32.join(root, "System32", "cmd.exe");
+}
+
+/**
+ * 生成「用独立控制台启动 OrcaTerm」的 spawn 计划（纯函数，便于单测断言）。
+ *
+ * 为什么绕一层 cmd：
+ * - 直接 spawn（detached + stdio:"ignore"）拉起的进程没有可用的控制台，OrcaTerm
+ *   内的本地终端用 ConPTY 起 pty 时会立刻失败，界面报「您的会话已断开」；
+ * - `cmd /c start "" "<exe>"` 让系统为 OrcaTerm 新建独立控制台，效果等同于用户
+ *   双击图标，pty 才能稳定存活。
+ *
+ * 安全边界：
+ * - 目标先经 canonical / 本地盘符 / .exe / lstat 校验，并整段加双引号作为字面量传入，
+ *   路径里的空格、&、括号不会被 cmd 当成分隔符；
+ * - windowsVerbatimArguments 让参数按这里拼好的原样交给 cmd，不做二次加引号或转义；
+ * - CDP 参数依旧只经 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量注入，不拼命令行；
+ * - 不设置 detached：`start` 自己就会创建新控制台，cmd 外壳执行完即退出。
+ *
+ * @param {string} target OrcaTerm.exe 绝对路径
+ * @returns {{ file: string, args: string[], options: Record<string, unknown> }}
+ */
+export function buildOrcaTermStartPlan(target) {
+  const canonical = validateOrcaTermTarget(target);
+  return {
+    file: resolveComspec(),
+    // /d：跳过注册表 AutoRun 脚本；/c：执行完即退出。
+    // 第 4 个参数是 start 的窗口标题（必须显式给空串），第 5 个是目标程序。
+    args: ["/d", "/c", "start", '""', `"${canonical}"`],
+    options: {
+      stdio: "ignore",
+      cwd: homedir(),
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    },
+  };
+}
+
+/**
+ * 经 `cmd /c start` 在独立控制台启动 OrcaTerm。
+ *
+ * 返回的 ChildProcess 是 **cmd 外壳**，毫秒级就会退出；本次拉起的真实 OrcaTerm
+ * 进程不能用 shell.pid 认定，必须用启动前后的进程差集另行识别
+ * （见 findNewOrcaTermProcesses）。CDP 参数只经 env 传入。
+ *
+ * realpath/lstat 校验与 spawn 在同一同步调用内完成，spawn 使用 canonical 路径。
+ *
  * @param {string} target exe 绝对路径
  * @param {NodeJS.ProcessEnv} env 已白名单过滤的子进程环境
  */
-function startOrcaTermProcess(target, env) {
-  const comspec = process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe";
-  return spawn(comspec, ["/c", "start", "", target], {
-    detached: true,
-    stdio: "ignore",
-    cwd: homedir(),
-    windowsHide: true,
-    env,
+export function startOrcaTermProcess(target, env) {
+  const plan = buildOrcaTermStartPlan(target);
+  return spawn(plan.file, plan.args, { ...plan.options, env });
+}
+
+/** exe 路径归一化，用于判断「是不是同一个可执行文件」。 */
+function normalizeExeKey(value) {
+  const raw = String(value ?? "").trim();
+  return raw ? win32.normalize(raw).toLowerCase() : "";
+}
+
+/** 全量 OrcaTerm 进程快照查询（含稳定创建时间，用于防止 PID 复用）。 */
+const ALL_ORCA_PROCS_QUERY =
+  "Get-CimInstance Win32_Process -Filter \"Name like 'OrcaTerm%'\" | " +
+  "ForEach-Object { \"$($_.ProcessId)|$($_.Name)|$($_.ExecutablePath)|$($_.CreationDate.ToUniversalTime().ToString('o'))\" }";
+
+/**
+ * 采集当前所有 OrcaTerm 进程快照（pid / name / exe / CreationDate）。
+ *
+ * 用于「启动前/启动后」做差集，是认定「本次拉起的是哪个进程」的依据。
+ * 严格模式（throwOnError）下：查询失败、stderr 有内容、任何一行格式异常、
+ * 缺少 CreationDate 都视为失败 —— 宁可放弃启动/清理，也不猜 PID。
+ *
+ * @param {{ timeoutMs?: number, throwOnError?: boolean, execFileImpl?: Function }} [options]
+ * @returns {Promise<Array<{ pid: number, name: string, path: string, createdAt: string }>>}
+ */
+export async function snapshotOrcaTermProcesses({
+  timeoutMs = 8000,
+  throwOnError = false,
+  execFileImpl = execFileAsync,
+} = {}) {
+  if (process.platform !== "win32") return [];
+  let stdout = "";
+  let stderr = "";
+  try {
+    ({ stdout, stderr } = await execFileImpl(
+      "powershell.exe",
+      ["-NoProfile", "-Command", ALL_ORCA_PROCS_QUERY],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
+    ));
+  } catch (error) {
+    if (throwOnError) throw error;
+    return [];
+  }
+  if (throwOnError && String(stderr ?? "").trim()) {
+    throw new Error(`CIM 查询返回异常输出：${String(stderr).trim()}`);
+  }
+
+  const list = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("|");
+    const pidRaw = String(parts[0] ?? "").trim();
+    const name = String(parts[1] ?? "").trim();
+    const path = String(parts[2] ?? "").trim();
+    const createdAt = String(parts[3] ?? "").trim();
+    const valid = parts.length === 4
+      && /^\d+$/.test(pidRaw)
+      && Number(pidRaw) > 0
+      && /orcaterm.*\.exe$/i.test(name)
+      && Boolean(createdAt);
+    if (!valid) {
+      if (throwOnError) throw new Error(`CIM 查询输出格式异常，无法确认 OrcaTerm 进程快照：${line.trim()}`);
+      continue;
+    }
+    list.push({ pid: Number(pidRaw), name, path, createdAt });
+  }
+  return list;
+}
+
+/**
+ * 用「启动前后快照差集」找出本次拉起的 OrcaTerm 进程。
+ *
+ * 认定条件（缺一不可）：启动前不存在、名称是 OrcaTerm*.exe、有稳定 CreationDate、
+ * exe 路径与本次启动的目标完全一致（双校验）。exe 无法确认时一律不认领，
+ * 因为「认错」比「认不到」危险得多 —— 认错会导致误关别人的进程。
+ *
+ * @param {{
+ *   before?: Array<{ pid: number }>,
+ *   expectExe?: string,
+ *   snapshotImpl?: typeof snapshotOrcaTermProcesses,
+ *   timeoutMs?: number,
+ * }} [options]
+ * @returns {Promise<{ ok: boolean, matched: Array<{ pid: number, name: string, path: string, createdAt: string }>, error: unknown }>}
+ */
+export async function findNewOrcaTermProcesses({
+  before = [],
+  expectExe = "",
+  snapshotImpl = snapshotOrcaTermProcesses,
+  timeoutMs = 8000,
+} = {}) {
+  const beforePids = new Set();
+  for (const item of before ?? []) {
+    const pid = Number(typeof item === "object" && item !== null ? item.pid : item);
+    if (Number.isInteger(pid) && pid > 0) beforePids.add(pid);
+  }
+  const expectKey = normalizeExeKey(expectExe);
+  let after;
+  try {
+    after = await snapshotImpl({ throwOnError: true, timeoutMs: Math.max(1, timeoutMs) });
+  } catch (error) {
+    return { ok: false, matched: [], error: error ?? new Error("进程快照查询失败") };
+  }
+  const matched = [];
+  for (const proc of after ?? []) {
+    const pid = Number(proc?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (beforePids.has(pid)) continue;
+    if (!/orcaterm.*\.exe$/i.test(String(proc.name ?? ""))) continue;
+    if (!proc.createdAt) continue;
+    if (expectKey && normalizeExeKey(proc.path) !== expectKey) continue;
+    matched.push({ pid, name: proc.name, path: proc.path, createdAt: proc.createdAt });
+  }
+  return { ok: true, matched, error: null };
+}
+
+/**
+ * 清理绑定在 ChildProcess 句柄上的进程（保留给直接 spawn 的调用方）。
+ *
+ * 注意：启动流程已改为 `cmd /c start`，shell 句柄是毫秒级退出的 cmd 而非 OrcaTerm，
+ * 因此启动/关停链路不再走这里，改由 findNewOrcaTermProcesses + killOrcaTermPids 处理。
+ *
+ * 只使用 spawn 返回的 ChildProcess 对象/进程句柄；条目里即使带有 PID，也绝不把
+ * PID 当作所有权证明，更不反查 PID 后 taskkill。进程已退出、kill 失败或等待超时
+ * 都直接放过，避免 PID 复用或并发同名实例被误杀。
+ *
+ * @param {Array<{ child: import("node:child_process").ChildProcess, pid?: number, exe?: string }>} entries
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<{ stopped: number, total: number }>}
+ */
+export async function cleanupSpawned(entries, { timeoutMs = 5000 } = {}) {
+  const children = [...new Set(
+    (entries ?? [])
+      .map((entry) => entry?.child)
+      .filter((child) => child && Number.isInteger(child.pid) && child.pid > 0 && typeof child.kill === "function"),
+  )];
+  let stopped = 0;
+  for (const child of children) {
+    if (await stopChild(child, timeoutMs)) stopped += 1;
+  }
+  return { stopped, total: children.length };
+}
+
+/** 等待直接 spawn 的启动/错误事件；超时也保留 child 句柄供调用方清理。 */
+function waitForChildSpawn(child, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener("spawn", onSpawn);
+      child.removeListener("error", onError);
+      resolve(error);
+    };
+    const onSpawn = () => finish(null);
+    const onError = (error) => finish(error);
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+    timer = setTimeout(() => {
+      const error = new Error("等待子进程启动事件超时");
+      error.code = "ETIMEDOUT";
+      finish(error);
+    }, Math.max(0, timeoutMs));
   });
 }
 
-/**
- * 识别本次「投递启动」真正拉起的 OrcaTerm PID。
- * 做法：启动前的 PID 快照做差集，再按 exe 路径校验（防 PID 复用 / 误认别的同名进程）。
- * 拿不到就返回 null，调用方据此放弃精确关停，绝不退化成按名清扫。
- * @param {string} target exe 绝对路径
- * @param {string} name 进程名
- * @param {Set<number>} beforePids 启动前的 PID 快照
- * @returns {Promise<number|null>}
- */
-async function identifyLaunchedPid(target, name, beforePids, { attempts = 10, intervalMs = 300 } = {}) {
-  const expected = String(target ?? "").trim().toLowerCase();
-  const wanted = String(name ?? "").trim().toLowerCase();
-  for (let i = 0; i < attempts; i += 1) {
-    await sleep(intervalMs);
-    const now = await listRunningOrcaTerm({ timeoutMs: 4000 });
-    const fresh = now.filter((x) => !beforePids.has(x.pid) && x.name.toLowerCase() === wanted);
-    if (fresh.length === 0) continue;
-    const detail = await describeOrcaTermPids(fresh.map((x) => x.pid), { timeoutMs: 4000 });
-    const hit = detail.find((x) => x.path && x.path.toLowerCase() === expected);
-    if (hit) return hit.pid;
-    if (detail.length > 0) return detail[0].pid;
-  }
-  return null;
-}
-
-/**
- * 清理「本次调用自己 spawn 出来、但没有贡献 CDP 端口」的进程。
- *
- * 双重校验（PID 存在 + exe 路径一致）后才 taskkill /PID，避免误杀用户实例；
- * 失败就放过，绝不做兜底的按名清扫。
- *
- * @param {Array<{ pid: number, exe: string }>} entries
- */
-async function cleanupSpawned(entries) {
-  const list = (entries ?? []).filter((entry) => Number.isInteger(entry?.pid) && entry.pid > 0);
-  if (list.length === 0) return;
-  const alive = await describeOrcaTermPids(list.map((entry) => entry.pid));
-  for (const proc of alive) {
-    const entry = list.find((item) => item.pid === proc.pid);
-    if (!entry) continue;
-    const expected = String(entry.exe ?? "").trim().toLowerCase();
-    if (expected && proc.path && proc.path.toLowerCase() !== expected) continue; // PID 被复用，放过
-    try {
-      await execFileAsync("taskkill", ["/F", "/PID", String(proc.pid)], { timeout: 5000, windowsHide: true });
-    } catch {
-      /* ignore */
+/** 只向已绑定的 ChildProcess 句柄发送终止信号，并等待其退出；不做 PID 兜底。 */
+function stopChild(child, timeoutMs) {
+  return new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve(true);
+      return;
     }
-  }
+    let settled = false;
+    let timer;
+    const finish = (exited) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener("exit", onExit);
+      child.removeListener("error", onError);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    const onError = () => finish(false);
+    child.once("exit", onExit);
+    child.once("error", onError);
+    timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+    try {
+      if (!child.kill()) finish(false);
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 /**
@@ -427,37 +923,44 @@ export async function killOrcaTerm(names, { timeoutMs = 10000, confirm = false }
  * 探测 CDP 端口：/json/list 里是否有 tauri.localhost 的页面。
  *
  * @param {number} port
- * @param {{ timeoutMs?: number }} [options]
+ * @param {{ timeoutMs?: number, fetchImpl?: typeof fetch }} [options]
+ * @param {typeof fetch} [options.fetchImpl] 可注入的 fetch 实现，默认使用全局 fetch。
  * @returns {Promise<{ ok: boolean, portOpen: boolean, tauriPage: boolean, pages: number }>}
  *   ok = 端口有服务；tauriPage = 且里面有 OrcaTerm 页面（真正的「可用」）。
  */
-export async function cdpProbe(port, { timeoutMs = 1500 } = {}) {
+export async function cdpProbe(port, { timeoutMs = 1500, fetchImpl = globalThis.fetch } = {}) {
   const p = Number(port);
   const result = { ok: false, portOpen: false, tauriPage: false, pages: 0 };
   if (!Number.isInteger(p) || p <= 0 || p > 65535) return result;
+  const controller = new AbortController();
+  // 同一个 signal/timer 必须覆盖响应头和响应体，避免 res.json() 无限等待。
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(`http://127.0.0.1:${p}/json/list`, {
+    const res = await fetchImpl(`http://127.0.0.1:${p}/json/list`, {
       signal: controller.signal,
       headers: { accept: "application/json" },
+      redirect: "manual",
     });
-    clearTimeout(timer);
+    if (res.status >= 300 && res.status < 400) return result;
     if (!res.ok) return result;
     result.portOpen = true;
-    const pages = await res.json().catch(() => null);
+    const pages = await res.json();
     if (!Array.isArray(pages)) return result;
     result.pages = pages.length;
-    result.tauriPage = pages.some(
-      (item) =>
-        item &&
-        typeof item.url === "string" &&
-        item.url.startsWith("http://tauri.localhost"),
-    );
+    result.tauriPage = pages.some((item) => {
+      if (!item || typeof item.url !== "string") return false;
+      try {
+        return new URL(item.url).origin === "http://tauri.localhost";
+      } catch {
+        return false;
+      }
+    });
     result.ok = result.portOpen;
     return result;
   } catch {
     return result;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -481,9 +984,14 @@ export async function cdpProbe(port, { timeoutMs = 1500 } = {}) {
  *      - restart=true 但 confirmRestart=false → needConfirm，什么都不做；
  *      - restart/confirmRestart 都为 true → 仅按 PID 精确关闭同名实例（校验 exe 防误杀），
  *        不使用 taskkill /IM 全名清扫。
- *   4. spawn（env 白名单收敛后只给子进程，不写系统环境）后轮询端口，
- *      以「端口连得上 + 有 tauri 页面」为准（参考 model-proxy：
- *      Windows 上 spawn 的首个进程常交接给既有实例，不能只看子进程存活）。
+ *      - 进程列表查询失败 → processCheckFailed，既不 spawn 也不 kill；无法证明「没有实例」
+ *        时不能继续启动。
+ *   4. 经 `cmd /c start "" "<exe>"` 在**独立控制台**启动（env 白名单收敛后只给子进程，
+ *      不写系统环境），再轮询端口，以「端口连得上 + 有 tauri 页面」为准。
+ *      直接 spawn 拉起的进程没有可用控制台，应用内本地终端用 ConPTY 起 pty 会秒退，
+ *      界面报「您的会话已断开」；cmd 外壳毫秒级退出，因此真实进程改用
+ *      「启动前后 PID 差集 + exe 路径 + CIM CreationDate」认定，只对认定归属的 PID
+ *      精确关停；认不出就不动任何进程，也不会再启动下一个变体。
  *
  * @param {object} [options]
  * @param {number} [options.port=9223] CDP 端口。
@@ -492,19 +1000,22 @@ export async function cdpProbe(port, { timeoutMs = 1500 } = {}) {
  * @param {boolean} [options.confirmRestart=false] 用户是否已在面板二次确认「关闭并重启」；
  *   restart=true 而此项为 false 时直接返回 needConfirm，不执行任何进程操作。
  * @param {number} [options.timeoutMs=20000] 等端口就绪的总超时。
+ * @param {typeof listRunningOrcaTerm} [options.listRunningImpl] 测试注入的进程列表查询。
+ * @param {typeof killOrcaTermPids} [options.killPidsImpl] 测试注入的按 PID 关闭实现。
+ * @param {typeof startOrcaTermProcess} [options.startProcessImpl] 测试注入的启动实现（返回 cmd 外壳句柄）。
+ * @param {typeof snapshotOrcaTermProcesses} [options.snapshotImpl] 测试注入的进程快照查询（用于 PID 差集）。
  * @returns {Promise<object>}
  *   成功：{ ok: true, status: "already" | "launched" | "handedOff", port, exe?, pid?, tried?, pages? }
+ *     其中 launched 表示 pid 是「启动前后差集 + exe 校验」确认的本次拉起的真实进程；
+ *     handedOff 表示端口就绪但没能确认本次拉起的 PID（此时绝不结束任何进程）。
  *   失败：{ ok: false, status: "badPort" | "notWindows" | "noExe" | "portBusy" | "needConfirm" |
- *           "runningWithoutCdp" | "killFailed" | "spawnFailed" | "timeout",
+ *           "runningWithoutCdp" | "processCheckFailed" | "killFailed" | "spawnFailed" | "cleanupFailed" | "timeout",
  *           detail?, port?, running?, pids?, exe?, tried?, envStripped? }
  */
-export async function launchOrcaTermCdp({
-  port = 9223,
-  exe = "",
-  restart = false,
-  confirmRestart = false,
-  timeoutMs = 20000,
-} = {}) {
+let launchQueue = Promise.resolve();
+
+export async function launchOrcaTermCdp(options = {}) {
+  const { port = 9223 } = options;
   const p = Number(port);
   if (!Number.isInteger(p) || p <= 0 || p > 65535) {
     return { ok: false, status: "badPort", detail: `非法端口：${port}` };
@@ -513,12 +1024,88 @@ export async function launchOrcaTermCdp({
     return { ok: false, status: "notWindows", detail: "一键启动 CDP 目前仅支持 Windows（WebView2 桌面端）。" };
   }
 
+  // 整个「检查 → spawn → 轮询 → 清理」流程串行化，避免并发请求互相穿插。
+  const run = launchQueue.then(() => launchOrcaTermCdpSerialized({ ...options, port: p }));
+  launchQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function launchOrcaTermCdpSerialized({
+  port = 9223,
+  exe = "",
+  restart = false,
+  confirmRestart = false,
+  timeoutMs = 20000,
+  listRunningImpl = listRunningOrcaTerm,
+  killPidsImpl = killOrcaTermPids,
+  startProcessImpl = startOrcaTermProcess,
+  snapshotImpl = snapshotOrcaTermProcesses,
+} = {}) {
+  const p = Number(port);
+  const budgetMs = normalizeTimeoutMs(timeoutMs);
+  // 总预算从串行函数入口计算，覆盖探测、发现、查询、关闭、启动等待和轮询。
+  const deadline = Date.now() + budgetMs;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  // 预算粒度保护：进程查询/快照/轮询每一步本身至少需要几毫秒，剩余预算不足时
+  // 直接视为已耗尽。否则 1ms 这类极小预算会因 Date.now() 的毫秒粒度出现
+  // 「刚好还剩 1ms」而继续下发进程查询或 spawn，违背「预算耗尽不动作」的约定。
+  const MIN_BUDGET_STEP_MS = 5;
+  const budgetExpired = () => deadline - Date.now() < MIN_BUDGET_STEP_MS;
+
+  const failures = [];
+  let lastLaunched = []; // 最近一次变体启动后经差集认定的进程（收尾清理用）
+
+  /**
+   * 只对「已认定归属」的 PID 精确关停：即 start 之后通过启动前后差集 + exe 校验
+   * 认定的本次拉起的进程。
+   *
+   * 清理是安全动作，不受总预算裁剪（最低保留 1s），否则预算耗尽时会把本次拉起的
+   * 进程留在原地抢 WebView2 用户数据目录。killOrcaTermPids 内部还会再查一次
+   * CIM 的 exe / CreationDate，PID 被复用或已换程序时直接中止，不会误杀。
+   */
+  const stopLaunched = async (entries) => {
+    const seen = new Set();
+    const targets = [];
+    for (const entry of entries ?? []) {
+      const pid = Number(entry?.pid);
+      if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue;
+      seen.add(pid);
+      targets.push({ pid, exe: String(entry?.path ?? entry?.exe ?? "") });
+    }
+    let stopped = 0;
+    const reasons = [];
+    for (const target of targets) {
+      let result;
+      try {
+        result = await killPidsImpl([target.pid], {
+          ...(target.exe ? { expectExe: target.exe } : {}),
+          timeoutMs: Math.min(5000, Math.max(1000, remaining())),
+        });
+      } catch (error) {
+        result = { ok: false, reason: error?.message ?? String(error) };
+      }
+      if (result?.ok) stopped += 1;
+      else reasons.push(result?.reason ?? `PID ${target.pid} 未能确认退出`);
+    }
+    return { stopped, total: targets.length, reason: reasons.join("；") };
+  };
+
+  const finishTimeout = ({ detail, ...extra } = {}) => ({
+    ...extra,
+    ok: false,
+    status: "timeout",
+    port: p,
+    detail: detail ?? `启动总预算 ${budgetMs}ms 已耗尽，未继续启动或尝试其他变体。`,
+  });
+
   // 1. 端口现状
-  const probe = await cdpProbe(p, { timeoutMs: 1500 });
-  if (probe.tauriPage) {
-    return { ok: true, status: "already", port: p, pages: probe.pages };
+  if (budgetExpired()) return finishTimeout();
+  const probeAtStart = await cdpProbe(p, { timeoutMs: Math.min(1500, Math.max(1, remaining())) });
+  if (budgetExpired()) return finishTimeout();
+  if (probeAtStart.tauriPage) {
+    return { ok: true, status: "already", port: p, pages: probeAtStart.pages };
   }
-  if (probe.portOpen) {
+  if (probeAtStart.portOpen) {
     return {
       ok: false,
       status: "portBusy",
@@ -535,23 +1122,35 @@ export async function launchOrcaTermCdp({
   const explicit = String(exe || "").trim();
   let candidates;
   if (explicit) {
-    if (!existsSync(explicit)) {
-      return { ok: false, status: "noExe", exe: explicit, detail: `OrcaTerm 路径不存在：${explicit}。请在设置里改对路径或清空以自动检测。` };
+    try {
+      candidates = [validateOrcaTermTarget(explicit)];
+    } catch (error) {
+      return { ok: false, status: "noExe", exe: explicit, detail: `${error?.message ?? error}：${explicit}。请在设置里改对路径或清空以自动检测。` };
     }
-    candidates = [explicit];
   } else {
+    if (budgetExpired()) return finishTimeout();
+    const discoveryTimeoutMs = Math.max(1, remaining());
     const [fromRunning, fromRegistry] = await Promise.all([
       // 发现环节失败（如 CIM/注册表查询被拦）不能拖垮整个启动：
       // 任一通道挂了就用另一通道，全挂才落到 noExe。
-      runningOrcaTermPaths().catch(() => []),
-      findOrcaTermInstallations().catch(() => []),
+      runningOrcaTermPaths({ timeoutMs: discoveryTimeoutMs }).catch(() => []),
+      findOrcaTermInstallations({ timeoutMs: discoveryTimeoutMs }).catch(() => []),
     ]);
+    if (budgetExpired()) return finishTimeout();
     const seen = new Set();
     candidates = [];
-    for (const c of [...fromRunning.map((x) => x.path), ...fromRegistry.map((x) => x.path)]) {
-      if (!c || seen.has(c.toLowerCase())) continue;
-      seen.add(c.toLowerCase());
-      candidates.push(c);
+    for (const candidate of [...fromRunning.map((x) => x.path), ...fromRegistry.map((x) => x.path)]) {
+      if (!candidate) continue;
+      let canonical;
+      try {
+        canonical = validateOrcaTermTarget(candidate);
+      } catch {
+        continue; // 注册表/CIM 发现到的非法路径不进入启动候选
+      }
+      const key = canonical.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(canonical);
     }
     candidates.sort(
       (a, b) => (variantOfExe(a) === "desktop" ? 0 : 1) - (variantOfExe(b) === "desktop" ? 0 : 1),
@@ -567,15 +1166,24 @@ export async function launchOrcaTermCdp({
 
   // 3. 已有实例：默认绝不碰用户的进程。
   //    - 调试端口只在进程启动时生效，运行中的实例没法原地补开；
-  //    - 此时若再 spawn 一个同变体实例，两个进程会抢同一份 WebView2 用户数据目录
+  //    - 此时若再启动一个同变体实例，两个进程会抢同一份 WebView2 用户数据目录
   //      （cookie / LevelDB 被锁），应用内同样表现为「会话已断开」；
-  //    - 所以只要同名进程在跑：未确认时既不 spawn 也不 kill，交还用户决定；
+  //    - 所以只要同名进程在跑：未确认时既不启动也不 kill，交还用户决定；
   //    - restart 必须同时带 confirmRestart（面板二次确认）才允许关停，且按 PID 精确关闭。
   const procName = (path) => basename(path).toLowerCase();
-  const spawned = []; // 本次调用真正拉起来的进程：{ pid, name, exe }
-  const failures = [];
-  const deadline = Date.now() + timeoutMs;
-  const runningBefore = await listRunningOrcaTerm();
+  let runningBefore;
+  if (budgetExpired()) return finishTimeout();
+  try {
+    runningBefore = await listRunningImpl({ throwOnError: true, timeoutMs: Math.max(1, remaining()) });
+  } catch (error) {
+    return {
+      ok: false,
+      status: "processCheckFailed",
+      port: p,
+      detail: `无法确认 OrcaTerm 进程状态，已中止启动（未启动或结束任何进程）：${error?.message ?? error}`,
+    };
+  }
+  if (budgetExpired()) return finishTimeout();
 
   if (restart && !confirmRestart) {
     return {
@@ -591,11 +1199,35 @@ export async function launchOrcaTermCdp({
   }
 
   for (let i = 0; i < candidates.length; i += 1) {
-    const target = candidates[i];
+    if (budgetExpired()) {
+      return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    }
+    let target;
+    try {
+      target = validateOrcaTermTarget(candidates[i]);
+    } catch (error) {
+      failures.push({ exe: candidates[i], invalid: error?.message ?? String(error) });
+      continue;
+    }
     const name = procName(target);
 
-    // 同名实例在跑（无论谁启动的）→ 未确认重启时既不 spawn 也不 kill
-    const runningNow = await listRunningOrcaTerm();
+    // 同名实例在跑（无论谁启动的）→ 未确认重启时既不启动也不 kill
+    let runningNow;
+    if (budgetExpired()) return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    try {
+      runningNow = await listRunningImpl({ throwOnError: true, timeoutMs: Math.max(1, remaining()) });
+    } catch (error) {
+      return {
+        ok: false,
+        status: "processCheckFailed",
+        port: p,
+        exe: target,
+        detail: `无法确认 OrcaTerm 进程状态，已中止后续启动（不会启动或结束任何进程）：${error?.message ?? error}`,
+      };
+    }
+    if (budgetExpired()) {
+      return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    }
     const same = runningNow.filter((x) => x.name.toLowerCase() === name);
     if (same.length > 0) {
       const pids = same.map((x) => x.pid);
@@ -619,7 +1251,8 @@ export async function launchOrcaTermCdp({
         continue;
       }
       // 用户已二次确认：按 PID 精确关停同名实例
-      const killed = await killOrcaTermPids(pids, { expectExe: target });
+      if (budgetExpired()) return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+      const killed = await killPidsImpl(pids, { expectExe: target, timeoutMs: Math.max(1, remaining()) });
       if (!killed.ok) {
         return {
           ok: false,
@@ -632,78 +1265,188 @@ export async function launchOrcaTermCdp({
       }
     }
 
-    // 启动：环境变量只进子进程，且剔除了宿主的 WEBVIEW2_* / *_PROXY / NODE_* 等污染项。
-    // 拉起方式必须走 ShellExecute 等价路径（cmd /c start），等价于双击快捷方式：
-    // 直接 spawn + stdio:"ignore" + windowsHide 会让 OrcaTerm 派生的本地 shell 拿到 NUL
-    // 标准句柄，pty 建好 1~2 秒即 EOF 退出，应用内表现为「会话已断开」
-    //（日志签名：pty_start → process ended，中间没有任何 ERROR）。
-    const { env: childEnv, stripped } = buildChildEnv(p);
-    const beforePids = new Set((await listRunningOrcaTerm({ timeoutMs: 4000 })).map((x) => x.pid));
-    let child;
+    if (budgetExpired()) {
+      return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    }
+
+    // 3.5 启动前进程快照：names 只取 OrcaTerm*.exe，含 CreationDate 防 PID 复用。
+    //     查询失败就直接中止 —— 认不出「启动前有哪些进程」，就无法证明「启动后新出现的
+    //     那个进程」是本次拉起的，后续任何关停都会变成猜测。
+    let beforeSnapshot;
     try {
-      child = startOrcaTermProcess(target, childEnv);
-      child.unref();
+      beforeSnapshot = await snapshotImpl({ throwOnError: true, timeoutMs: Math.max(1, remaining()) });
     } catch (error) {
+      return {
+        ok: false,
+        status: "processCheckFailed",
+        port: p,
+        exe: target,
+        detail: `无法确认 OrcaTerm 进程快照，已中止启动（未启动或结束任何进程）：${error?.message ?? error}`,
+      };
+    }
+    if (budgetExpired()) {
+      return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    }
+
+    // 4. 启动：经 cmd /c start 在独立控制台拉起（等价双击图标），环境变量只进子进程。
+    //    CDP 参数只经 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 注入，不拼命令行。
+    const { env: childEnv, stripped } = buildChildEnv(p);
+    if (budgetExpired()) {
+      return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+    }
+    let shell = null;
+    let shellError = null;
+    try {
+      // startOrcaTermProcess 内部同步 realpath/lstat 后立即 spawn cmd，使用 canonical 路径。
+      shell = startProcessImpl(target, childEnv);
+      shellError = await waitForChildSpawn(shell, Math.max(1, remaining()));
+      shell.unref();
+    } catch (error) {
+      shellError = error;
+    }
+    if (shellError) {
       return {
         ok: false,
         status: "spawnFailed",
         exe: target,
         ...(stripped.length > 0 ? { envStripped: stripped } : {}),
-        detail: `启动失败：${error?.message ?? error}`,
+        detail: `启动失败（cmd /c start 未能执行）：${shellError?.message ?? shellError}`,
       };
     }
 
-    // cmd /c start 是「投递即返回」：child.pid 指向 cmd.exe，不是 OrcaTerm。
-    // 真实 PID 用启动前后的进程差集识别并按 exe 路径校验，供后续精确关停使用。
-    // 识别不到就返回 null —— 宁可不动任何进程，也不做按名清扫。
-    const launchedPid = await identifyLaunchedPid(target, name, beforePids);
-    const spawnedEntry = { pid: launchedPid, name, exe: target };
-    const tracked = Number.isInteger(launchedPid) && launchedPid > 0;
-    if (tracked) spawned.push(spawnedEntry);
+    // 5. 认定本次拉起的真实进程：cmd 外壳毫秒级退出，child.pid 没有意义，
+    //    只能用「启动前快照不存在 + 名称 OrcaTerm*.exe + exe 路径一致 + CreationDate 存在」。
+    const launched = [];
+    const identify = async () => {
+      const found = await findNewOrcaTermProcesses({
+        before: beforeSnapshot,
+        expectExe: target,
+        snapshotImpl,
+        timeoutMs: Math.min(8000, Math.max(1000, remaining() || 1000)),
+      });
+      if (!found.ok) return found;
+      for (const item of found.matched) {
+        if (!launched.some((entry) => entry.pid === item.pid)) launched.push(item);
+      }
+      return found;
+    };
+    const firstLook = await identify();
+    if (!firstLook.ok) {
+      // 认不出 → 不猜 PID、不 kill、也不换档启动（否则残留实例会抢数据目录）
+      return {
+        ok: false,
+        status: "processCheckFailed",
+        port: p,
+        exe: target,
+        tried: [...failures.map((failure) => failure.exe), target],
+        detail:
+          `已发出启动命令，但无法通过启动前后进程差集确认本次拉起的 OrcaTerm 进程，因此不会结束任何进程：${firstLook.error?.message ?? firstLook.error}。` +
+          `请手动确认 OrcaTerm 状态（若已打开并可用，无需再点启动）。`,
+      };
+    }
 
-    // 等端口就绪（以端口可连为准 —— WebView2 的调试端口只在进程启动时可开）
-    const perTryMs = Math.max(4000, Math.min(12000, deadline - Date.now()));
+    // 6. 等端口就绪（以端口可连为准 —— WebView2 的调试端口只在进程启动时可开）
+    const perTryMs = Math.min(12000, remaining());
     const started = Date.now();
     let probe = null;
-    while (Date.now() - started < perTryMs) {
-      probe = await cdpProbe(p, { timeoutMs: 1000 });
+    while (remaining() > 0 && Date.now() - started < perTryMs) {
+      const probeMs = Math.min(1000, remaining(), perTryMs - (Date.now() - started));
+      if (probeMs <= 0) break;
+      probe = await cdpProbe(p, { timeoutMs: Math.max(1, probeMs) });
+      if (budgetExpired()) break;
       if (probe.tauriPage) {
-        // 成功：只清理「本次自己启动、且确实没贡献端口」的其他变体（按 PID + exe 双校验）
-        const others = spawned.filter((item) => item.pid !== spawnedEntry.pid);
-        if (others.length > 0) await cleanupSpawned(others);
+        const primary = launched[0] ?? null;
+        let detail;
+        if (!primary) {
+          detail =
+            "调试端口已就绪，但启动前后差集里没出现新的 OrcaTerm 进程（可能已由你正在运行的实例接管）。插件没有结束任何进程。";
+        } else if (launched.length > 1) {
+          detail = `调试端口已就绪；本次启动识别到 ${launched.length} 个新进程（PID ${launched
+            .map((entry) => entry.pid)
+            .join("、")}），均保持运行，未结束任何进程。`;
+        }
         return {
           ok: true,
-          status: tracked ? "launched" : "handedOff",
+          status: primary ? "launched" : "handedOff",
           port: p,
           exe: target,
-          pid: launchedPid ?? null,
+          pid: primary?.pid ?? null,
+          pids: launched.map((entry) => entry.pid),
           tried: candidates.slice(0, i + 1),
           pages: probe.pages,
-          ...(tracked
-            ? {}
-            : {
-                detail:
-                  "调试端口已就绪，但没能从进程差集里确认本次拉起的 PID（可能被单实例机制交接给已有实例）。插件未结束任何进程。",
-              }),
+          ...(detail ? { detail } : {}),
           ...(stripped.length > 0 ? { envStripped: stripped } : {}),
         };
       }
-      await sleep(500);
+      // 端口还没开：顺带补齐进程识别（进程可能比 cmd 退出得晚一些）
+      if (launched.length === 0) await identify();
+      if (budgetExpired() || Date.now() - started >= perTryMs) break;
+      await sleep(Math.min(500, remaining(), perTryMs - (Date.now() - started)));
     }
-    failures.push({ exe: target, portOpen: Boolean(probe?.portOpen), pid: launchedPid ?? null });
+    failures.push({
+      exe: target,
+      portOpen: Boolean(probe?.portOpen),
+      pid: launched[0]?.pid ?? null,
+      pids: launched.map((entry) => entry.pid),
+    });
 
-    // 还有下一个候选：只清掉本次自己启动的这个进程，再试下一个
+    if (budgetExpired()) {
+      const cleanup = await stopLaunched(launched);
+      if (cleanup.total > 0 && cleanup.stopped < cleanup.total) {
+        return {
+          ok: false,
+          status: "cleanupFailed",
+          port: p,
+          exe: target,
+          pids: launched.map((entry) => entry.pid),
+          detail: `启动总预算耗尽，且本次拉起的 OrcaTerm 未能全部关停：${cleanup.reason || "未知原因"}。请在任务管理器里手动确认。`,
+        };
+      }
+      return finishTimeout({
+        exe: target,
+        tried: failures.map((failure) => failure.exe),
+        pids: launched.map((entry) => entry.pid),
+      });
+    }
+
+    // 还有下一个候选：先关掉本次拉起的进程，避免残留实例抢占 WebView2 数据目录。
     if (i < candidates.length - 1) {
-      await cleanupSpawned([spawnedEntry]);
-      const idx = spawned.indexOf(spawnedEntry);
-      if (idx >= 0) spawned.splice(idx, 1);
+      const cleanup = await stopLaunched(launched);
+      lastLaunched = [];
+      if (cleanup.total > 0 && cleanup.stopped < cleanup.total) {
+        return {
+          ok: false,
+          status: "cleanupFailed",
+          port: p,
+          exe: target,
+          pids: launched.map((entry) => entry.pid),
+          detail: `本次拉起的 OrcaTerm（PID ${launched
+            .map((entry) => entry.pid)
+            .join("、")}）未能确认退出，已停止尝试其他变体：${cleanup.reason || "未知原因"}。请手动确认进程状态后重试。`,
+        };
+      }
+      if (budgetExpired()) {
+        return finishTimeout({ tried: failures.map((failure) => failure.exe) });
+      }
+    } else {
+      lastLaunched = launched;
     }
   }
 
-  // 最后一个候选失败时也要收尾：本次自己启动、却没开出端口的进程按 PID 关掉，
-  // 否则会留下一个「没开调试端口」的实例，让下次点「启动」只能走 runningWithoutCdp。
-  const leftovers = spawned.splice(0, spawned.length);
-  if (leftovers.length > 0) await cleanupSpawned(leftovers);
+  // 7. 最后一个候选也没开出端口：收尾关掉本次拉起的进程（只按差集认定的 PID + exe 校验）。
+  const cleanup = lastLaunched.length > 0
+    ? await stopLaunched(lastLaunched)
+    : { stopped: 0, total: 0, reason: "" };
+  if (cleanup.total > 0 && cleanup.stopped < cleanup.total) {
+    return {
+      ok: false,
+      status: "cleanupFailed",
+      port: p,
+      tried: failures.map((failure) => failure.exe),
+      pids: lastLaunched.map((entry) => entry.pid),
+      detail: "本次启动但没开出调试端口的进程未能全部确认退出，请手动确认 OrcaTerm 进程状态（插件没有按进程名批量 taskkill）。",
+    };
+  }
 
   const skipped = failures.some((f) => f.skippedRunning);
   return {
@@ -718,10 +1461,12 @@ export async function launchOrcaTermCdp({
         ? "（其中一些变体的 OrcaTerm 正在运行且没开调试端口，调试端口无法原地补开；插件不会自动结束你的实例 —— 请手动退出后重试，或在面板上确认后再「关闭并重启」）"
         : "") +
       `整个过程中插件没有结束你原有的任何 OrcaTerm 进程` +
-      (failures.some((f) => f.pid)
-        ? `（本次启动但没开出调试端口的进程已按 PID 关闭，不留残留实例）。`
-        : `。`) +
-      `不影响日常使用：活 token 会自动退回 data.bin 续期链（不需要重新登录）；` +
-      `想要 CDP 活 token 通道，可手动用 refs/orcaterm_proxy/start-orcaterm.ps1 的方式启动旧版 OrcaTerm。`,
+      (cleanup.total > 0
+        ? cleanup.stopped === cleanup.total
+          ? "（本次启动但没开出调试端口的进程已确认退出，不留残留实例）。"
+          : "（本次启动但没开出调试端口的进程未能全部确认退出；插件没有按进程名批量 taskkill）。"
+        : "。") +
+      `不影响日常使用：CDP 不可用时会尝试 data.bin OAuth；若加密 refresh token 无法续期，活 token 过期后需重新打开 CDP 或在 OrcaTerm 里重新登录。` +
+      `想要 CDP 活 token 通道，可手动以带调试端口参数的方式启动旧版 OrcaTerm。`,
   };
 }

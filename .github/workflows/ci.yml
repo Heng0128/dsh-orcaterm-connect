@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node 24.9.0 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.9.0"
+      - name: Install peer dependencies
+        run: npm install --no-save --ignore-scripts --no-package-lock "@deepseek-ai/cordis@4.1.0" "@deepseek-ai/dsh@0.2.2-rc.5" "@deepseek-ai/dsh-error@0.2.2-rc.5" "@deepseek-ai/dsh-llm@0.2.2-rc.5"
+      - name: Run all tests
+        run: npm run test:all
+      - name: Verify real DSH host integration
+        run: npm run test:host
+      - name: Verify package contents
+        run: npm pack --dry-run

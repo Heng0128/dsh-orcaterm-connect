@@ -85,6 +85,32 @@ async function readJsonFile(path) {
   }
 }
 
+/** JWT 形态：三段 base64url、点分隔（刷新凭据与 access token 同形）。 */
+const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/**
+ * 判断一枚「刷新凭据」是否是插件可用的形态。
+ *
+ * 桌面端把 OAuth refresh token 以**加密密文**写进 data.bin（走自己的 secret_set 通道），
+ * 插件没有对应的解密能力：那串值是 base64 密文，既不是 JWT，解码后还含不可打印字节。
+ * 拿它去调 OAuthRefreshToken 只会换回 INVALID_REFRESH_TOKEN，看上去跟「服务端把登录态
+ * 作废了」一模一样，实际只是本地这枚凭据根本不可用。所以续期前先做形态判定：
+ * 明显不是可用刷新凭据时不发请求，直接按「本地刷新凭据不可用」处理。
+ *
+ * @param {unknown} value data.bin 里的 oauth_refresh_token_v2（或其它来源的刷新凭据）。
+ * @returns {{ usable: boolean, reason: "ok"|"empty"|"non-printable"|"too-short"|"too-long"|"not-jwt" }}
+ */
+export function refreshTokenStatus(value) {
+  if (typeof value !== "string" || !value.trim()) return { usable: false, reason: "empty" };
+  const token = value.trim();
+  // 可打印 ASCII 之外（控制字符、非 ASCII、内部空白）都不可能是一枚 JWT 刷新凭据。
+  if (/[^\x21-\x7e]/.test(token)) return { usable: false, reason: "non-printable" };
+  if (token.length < 40) return { usable: false, reason: "too-short" };
+  if (token.length > 8192) return { usable: false, reason: "too-long" };
+  if (!JWT_SHAPE.test(token)) return { usable: false, reason: "not-jwt" };
+  return { usable: true, reason: "ok" };
+}
+
 /**
  * 从桌面端 data.bin 里取 OAuth 登录态。
  *
@@ -96,10 +122,15 @@ export async function harvestDesktopOAuth() {
     if (!json || typeof json !== "object") continue;
     const token = typeof json.oauth_access_token === "string" ? json.oauth_access_token : "";
     if (!token) continue;
+    const rawRefresh = typeof json.oauth_refresh_token_v2 === "string" ? json.oauth_refresh_token_v2 : "";
+    const refresh = refreshTokenStatus(rawRefresh);
     return {
       mode: "oauth",
       token,
-      refreshToken: typeof json.oauth_refresh_token_v2 === "string" ? json.oauth_refresh_token_v2 : "",
+      // 只有形态可用的刷新凭据才交给续期逻辑；密文 / 垃圾值一律留空并记下 issue，
+      // 避免拿它去撞 OAuthRefreshToken，把「本地不可用」误读成「服务端作废」。
+      refreshToken: refresh.usable ? rawRefresh : "",
+      refreshTokenIssue: refresh.usable ? "" : refresh.reason,
       exp: toEpochSeconds(json.oauth_expires_at),
       userId: json.userId != null ? String(json.userId) : "",
       accountType: typeof json.userAccountType === "string" ? json.userAccountType : "",
@@ -221,9 +252,15 @@ export async function harvestDesktopCookies() {
  */
 export function buildConsoleCookie(parts = {}) {
   const list = [];
-  if (parts.uin) list.push(`uin=${parts.uin}`);
-  if (parts.skey) list.push(`skey=${parts.skey}`);
-  if (parts.p_skey) list.push(`p_skey=${parts.p_skey}`);
+  for (const name of ["uin", "skey", "p_skey"]) {
+    if (!parts[name]) continue;
+    const value = String(parts[name]);
+    // Cookie 最终会进入自定义代理请求头；CR/LF/NUL 及其它 C0/C1 控制字符一律拒绝。
+    if (/[\x00-\x1f\x7f-\x9f]/.test(value)) {
+      throw new Error(`控制台凭证 ${name} 包含非法控制字符`);
+    }
+    list.push(`${name}=${value}`);
+  }
   return list.join("; ");
 }
 

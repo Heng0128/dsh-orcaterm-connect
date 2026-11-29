@@ -1,10 +1,11 @@
 /**
  * Host 侧数据层：配置合并、凭证解析、token 续期、模型清单、状态快照。
  *
- * 配置持久化在 ~/.dsh/orcaterm-connect-config.json，与 cordis.patch.yml 的初始值合并。
+ * 配置持久化在 DSH_HOME（默认 ~/.dsh），与 cordis.patch.yml 的初始值合并。
  * 凭证四类来源：桌面端 OAuth / CDP 活 token（credentials-cdp.js）/ 网页 session / 控制台 uin+skey。
  */
-import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
+import { readFile, mkdir } from "node:fs/promises";
+import { writeFileAtomic, withFileLock } from "./file-lock.js";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
@@ -29,48 +30,131 @@ import {
   authHeaders,
   buildBody,
   chatUrl,
+  createSseFrameParser,
   credentialErrorCode,
   isCredentialError,
   isSseResponse,
+  MAX_SSE_BYTES,
   parseErrorBody,
   parseOutcomeBody,
-  parseSseData,
+  parseSseFrame,
+  readResponseText,
 } from "./protocol.js";
 import { createProxyFetch, detectSystemProxy, describeNetError, isProxyTransportError, normalizeProxyUrl, probeProxy, shouldBypassProxy } from "./proxy-http.js";
 
-const ORIGIN = "https://orcaterm.ai";
-const ISSUE_URL = `${ORIGIN}/cgi/api?action=OAuthIssueAccessToken`;
-const REFRESH_URL = "https://orcaterm.com/cgi/api?action=OAuthRefreshToken";
-const CGI_API = `${ORIGIN}/cgi/api`;
 
 /** 可用模型清单。
  *
  * 取自 opencode-orcaterm-auth 的 MODEL_SPECS（9 个推荐 id）与
  * orcaterm-model-proxy 的实测清单，去重后按厂商分组。
  *
- * contextWindow（token）：参考 opencode-orcaterm-auth README 的模型表
- * （DeepSeek V4 系列 128k），统一按 128K 保守上报——DSH 的
- * compaction-basic 用它算压缩阈值，报小只会提前压缩（无害），报大会在上游
- * 真溢出时才炸。OrcaTerm 的 ACP 信封服务端容量更大（256k~1M 档），
- * 约束的是底层模型窗口。
+ * contextWindow（token）：DSH 的 compaction-basic 用它算压缩阈值
+ *（thresholdRatio 默认 0.8，headroomTokens 默认 65536）。默认按 262144 上报，
+ * 让阈值落在约 21 万 token，压缩能在会话变长时真正触发；报成 1M 时阈值高达
+ * 约 84 万 token，多数会话永远到不了，宿主压缩形同虚设，每轮仍全量 prefill。
+ * 报小只是提前压缩（有损但可控），报大会拖到上游真溢出才炸。
+ * OrcaTerm ACP 信封服务端容量为 256k~1M 档，真正的约束是底层模型窗口。
  */
-export const DEFAULT_CONTEXT_WINDOW = 131072;
+export const DEFAULT_CONTEXT_WINDOW = 262144;
 
+/**
+ * 推理强度档位：low / high / max 三档，全项目单点定义在此。
+ *
+ * panel-api.js、adapter/prompt.js、client.js 一律引用这里，禁止再各自维护副本；
+ * 历史配置中的 medium 已废弃，读取/保存时迁移为 high（见 LEGACY_REASONING_EFFORTS）。
+ */
+export const REASONING_EFFORTS = Object.freeze([
+  Object.freeze({ id: "low", name: "Low" }),
+  Object.freeze({ id: "high", name: "High" }),
+  Object.freeze({ id: "max", name: "Max" }),
+]);
+
+/** 档位 id 列表（顺序即面板下拉顺序）。 */
+export const REASONING_EFFORT_IDS = Object.freeze(REASONING_EFFORTS.map((effort) => effort.id));
+
+/** 默认档：未显式配置、或配置与模型能力不匹配时都落到这里。 */
+export const DEFAULT_REASONING_EFFORT = "high";
+
+/** 历史档位 → 现档位：medium 已废弃，一律迁移为 high，不静默丢弃用户选择。 */
+export const LEGACY_REASONING_EFFORTS = Object.freeze({ medium: DEFAULT_REASONING_EFFORT });
+
+const EFFORTS_FULL = REASONING_EFFORT_IDS;
+const EFFORTS_LOW_HIGH = Object.freeze(["low", "high"]);
+const EFFORTS_HIGH_ONLY = Object.freeze(["high"]);
+
+/**
+ * 内置模型清单。efforts 声明该模型支持的档位集合（顺序即渲染顺序），
+ * defaultEffort 为该模型的默认档；只有一个档位时视作固定档（fixedEffort）。
+ */
 export const DEFAULT_MODELS = [
-  { id: "TokenHub/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", vendor: "DeepSeek", free: true, note: "默认" },
-  { id: "TokenHub/deepseek-v4-flash", name: "DeepSeek V4 Flash", vendor: "DeepSeek", free: true },
-  { id: "TokenHub/deepseek-v4-pro", name: "DeepSeek V4 Pro", vendor: "DeepSeek", free: true },
-  { id: "TokenHub/kimi-k3", name: "Kimi K3", vendor: "Moonshot", free: true },
-  { id: "TokenHub/glm-5.3-flash", name: "GLM 5.3 Flash", vendor: "智谱", free: true },
-  { id: "TokenHub/glm-5.3", name: "GLM 5.3", vendor: "智谱", free: true, noVision: true },
-  { id: "TokenHub/glm-5.2", name: "GLM 5.2", vendor: "智谱", free: true },
-  { id: "Hunyuan3/hy3", name: "Hunyuan 3", vendor: "腾讯混元", free: true, noVision: true },
-  { id: "Hunyuan3/hy4-preview", name: "Hunyuan 4 Preview", vendor: "腾讯混元", free: true },
+  { id: "TokenHub/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", vendor: "DeepSeek", free: true, note: "默认", efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/deepseek-v4-flash", name: "DeepSeek V4 Flash", vendor: "DeepSeek", free: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/deepseek-v4-pro", name: "DeepSeek V4 Pro", vendor: "DeepSeek", free: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/kimi-k3", name: "Kimi K3", vendor: "Moonshot", free: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/glm-5.3-flash", name: "GLM 5.3 Flash", vendor: "智谱", free: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/glm-5.3", name: "GLM 5.3", vendor: "智谱", free: true, noVision: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "TokenHub/glm-5.2", name: "GLM 5.2", vendor: "智谱", free: true, efforts: EFFORTS_FULL, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "Hunyuan3/hy3", name: "Hunyuan 3", vendor: "腾讯混元", free: true, noVision: true, efforts: EFFORTS_LOW_HIGH, defaultEffort: DEFAULT_REASONING_EFFORT },
+  { id: "Hunyuan3/hy4-preview", name: "Hunyuan 4", vendor: "腾讯混元", free: true, note: "上游 id 含 preview", efforts: EFFORTS_HIGH_ONLY, defaultEffort: "high" },
 ];
+
+/**
+ * 模型档位能力：任意模型对象（内置或自定义）都能算出可用档位集合。
+ *
+ * 自定义模型未声明 efforts 时按全档处理，避免把未知能力当成"没有档位"。
+ *
+ * @param {object} [model]
+ * @returns {{ efforts: string[], defaultEffort: string, fixed: boolean }}
+ */
+export function reasoningCapabilitiesOf(model) {
+  const declared = Array.isArray(model?.efforts) ? model.efforts : [];
+  const efforts = declared.filter((id) => REASONING_EFFORT_IDS.includes(id));
+  const usable = efforts.length ? efforts : [...EFFORTS_FULL];
+  const wanted = typeof model?.defaultEffort === "string" ? model.defaultEffort : "";
+  const defaultEffort = usable.includes(wanted)
+    ? wanted
+    : usable.includes(DEFAULT_REASONING_EFFORT)
+      ? DEFAULT_REASONING_EFFORT
+      : usable[0];
+  return { efforts: usable, defaultEffort, fixed: usable.length <= 1 };
+}
+
+/** 档位别名归一：medium → high；非字符串或空串返回 ""。 */
+export function normalizeEffortAlias(value) {
+  if (typeof value !== "string") return "";
+  const raw = value.trim().toLowerCase();
+  if (!raw) return "";
+  return LEGACY_REASONING_EFFORTS[raw] ?? raw;
+}
+
+/**
+ * 按模型能力落档：候选档不在该模型集合内时取该模型默认档。
+ *
+ * @param {object} [model] 模型元数据（含 efforts / defaultEffort）。
+ * @param {unknown} value 候选档位（可为历史 medium）。
+ * @returns {{ effort: string, fallback: boolean, migrated: boolean, requested: string }}
+ */
+export function resolveEffortForModel(model, value) {
+  const capabilities = reasoningCapabilitiesOf(model);
+  const requested = normalizeEffortAlias(value);
+  const migrated = typeof value === "string" && value.trim().toLowerCase() !== requested && Boolean(requested);
+  if (capabilities.efforts.includes(requested)) {
+    return { effort: requested, fallback: false, migrated, requested };
+  }
+  return { effort: capabilities.defaultEffort, fallback: Boolean(requested), migrated, requested };
+}
+
+/** 按 id 在给定模型表里查元数据；查不到返回 null（调用方按全档处理）。 */
+export function findModel(models, id) {
+  if (!id || !Array.isArray(models)) return null;
+  return models.find((model) => model?.id === id) ?? null;
+}
 
 /** 可调参数的合法取值，供面板渲染下拉框。 */
 export const OPTIONS = {
-  reasoningEffort: ["low", "medium", "high"],
+  // 档位与模型能力同源：id 列表做校验，reasoningEfforts 带显示名供渲染。
+  reasoningEffort: [...REASONING_EFFORT_IDS],
+  reasoningEfforts: REASONING_EFFORTS.map((effort) => ({ id: effort.id, name: effort.name })),
   authMode: ["auto", "desktop", "session", "console"],
   proxy: ["auto", "none"],
 };
@@ -89,12 +173,16 @@ const RUNTIME_KEYS = [
   "skey",
   "model",
   "reasoningEffort",
+  "reasoningEffortByModel",
   "showReasoning",
   "enableTools",
   "enableImages",
   "maxRetries",
   "fallbackModel",
   "connectTimeoutMs",
+  "streamTotalTimeoutMs",
+  "streamHardTimeoutMs",
+  "streamIdleTimeoutMs",
   "titleTimeoutMs",
   "contextTrimChars",
   "disabledModels",
@@ -104,34 +192,260 @@ const RUNTIME_KEYS = [
   "orcatermExe",
 ];
 
-export function parseJwt(token) {
-  try {
-    const parts = String(token).split(".");
-    if (parts.length < 2) return null;
-    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    b64 += "=".repeat((4 - (b64.length % 4)) % 4);
-    return JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-  } catch {
-    return null;
+const MAX_TIMER_MS = 2_147_483_647;
+const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** 配置校验错误：面板可据此返回 400，而不是把它当成宿主内部故障。 */
+export class RuntimeConfigError extends Error {
+  constructor(field, message) {
+    super(message);
+    this.name = "RuntimeConfigError";
+    this.code = "INVALID_CONFIG";
+    this.field = field;
   }
 }
 
-async function readTextFile(path) {
-  try {
-    return await readFile(path, "utf8");
-  } catch {
-    return "";
-  }
+export function isRuntimeConfigError(error) {
+  return error?.code === "INVALID_CONFIG" && error?.name === "RuntimeConfigError";
 }
 
-function credKey(cred) {
-  if (!cred) return "";
-  // oauth 凭证带上 source：不同来源（data.bin / cdp:9223）的 token 前 24 字符
-  // 往往是同一个 JWT 头（eyJhbGciOiJIUzI1NiIsInR5...），不带来源会误去重。
-  if (cred.mode === "oauth") return `oauth:${cred.source || "-"}:${String(cred.token).slice(0, 24)}`;
-  if (cred.mode === "console") return `console:${cred.cookie}`;
-  return `session:${cred.cookie}`;
+function invalidConfig(field, expectation) {
+  throw new RuntimeConfigError(field, `配置字段 ${field} ${expectation}`);
 }
+
+function normalizeString(value, field, { allowEmpty = false, trim = false } = {}) {
+  if (typeof value !== "string") invalidConfig(field, "必须是字符串");
+  const normalized = trim ? value.trim() : value;
+  if (!allowEmpty && !normalized.trim()) invalidConfig(field, "不能为空");
+  return normalized;
+}
+
+function normalizeInteger(value, field, { min, max = Number.MAX_SAFE_INTEGER }) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    invalidConfig(field, `必须是 ${min}..${max} 范围内的整数`);
+  }
+  return value;
+}
+
+function normalizeEnum(value, field, choices) {
+  if (typeof value !== "string" || !choices.includes(value)) {
+    invalidConfig(field, `必须是 ${choices.join(" / ")} 之一`);
+  }
+  return value;
+}
+
+function normalizeDisabledModels(value) {
+  if (!Array.isArray(value)) invalidConfig("disabledModels", "必须是非空模型 id 字符串数组");
+  const ids = Array.from(value);
+  if (ids.some((id) => typeof id !== "string" || !id.trim())) {
+    invalidConfig("disabledModels", "必须是非空模型 id 字符串数组");
+  }
+  return ids.map((id) => id.trim());
+}
+
+function normalizeProxy(value) {
+  const proxy = normalizeString(value, "proxy", { trim: true });
+  if (proxy === "auto" || proxy === "none" || proxy === "direct") return proxy;
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(proxy) ? proxy : `http://${proxy}`);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+      invalidConfig("proxy", "必须是 auto、none 或有效的 HTTP(S) 代理地址");
+    }
+  } catch (error) {
+    if (isRuntimeConfigError(error)) throw error;
+    invalidConfig("proxy", "必须是 auto、none 或有效的 HTTP(S) 代理地址");
+  }
+  return proxy;
+}
+
+/** 全局档位（历史字段）：保留兼容，medium 迁移为 high，其余非法值仍拒绝。 */
+function normalizeReasoningEffort(value) {
+  return normalizeEnum(normalizeEffortAlias(value), "reasoningEffort", OPTIONS.reasoningEffort);
+}
+
+/**
+ * 按模型存储的档位表：{ [modelId]: effort }。
+ *
+ * 值必须落在全局档位集合内（medium 迁移为 high）；与具体模型能力是否匹配不在这里判定，
+ * 由 applyEffortCapabilities 在合并后按模型能力收敛并留下可见提示。
+ */
+function normalizeReasoningEffortByModel(value) {
+  if (!isRecord(value)) invalidConfig("reasoningEffortByModel", "必须是按模型记录档位的对象");
+  const normalized = {};
+  for (const [rawId, rawEffort] of Object.entries(value)) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) invalidConfig("reasoningEffortByModel", "模型 id 必须是非空字符串");
+    normalized[id] = normalizeEnum(normalizeEffortAlias(rawEffort), "reasoningEffortByModel", OPTIONS.reasoningEffort);
+  }
+  return normalized;
+}
+
+const RUNTIME_NORMALIZERS = {
+  authMode: (value) => normalizeEnum(value, "authMode", OPTIONS.authMode),
+  desktopAuth: (value) => {
+    if (typeof value !== "boolean") invalidConfig("desktopAuth", "必须是布尔值");
+    return value;
+  },
+  cookie: (value) => normalizeString(value, "cookie", { allowEmpty: true }),
+  uin: (value) => normalizeString(value, "uin", { allowEmpty: true, trim: true }),
+  skey: (value) => normalizeString(value, "skey", { allowEmpty: true, trim: true }),
+  model: (value) => normalizeString(value, "model", { trim: true }),
+  reasoningEffort: normalizeReasoningEffort,
+  reasoningEffortByModel: normalizeReasoningEffortByModel,
+  showReasoning: (value) => {
+    if (typeof value !== "boolean") invalidConfig("showReasoning", "必须是布尔值");
+    return value;
+  },
+  enableTools: (value) => {
+    if (typeof value !== "boolean") invalidConfig("enableTools", "必须是布尔值");
+    return value;
+  },
+  enableImages: (value) => {
+    if (typeof value !== "boolean") invalidConfig("enableImages", "必须是布尔值");
+    return value;
+  },
+  maxRetries: (value) => normalizeInteger(value, "maxRetries", { min: 0 }),
+  fallbackModel: (value) => normalizeString(value, "fallbackModel", { allowEmpty: true, trim: true }),
+  connectTimeoutMs: (value) => normalizeInteger(value, "connectTimeoutMs", { min: 1, max: MAX_TIMER_MS }),
+  // 流超时三项：0 是有效值，表示「不限制」，不能再当作非法值回落默认。
+  streamTotalTimeoutMs: (value) => normalizeInteger(value, "streamTotalTimeoutMs", { min: 0, max: MAX_TIMER_MS }),
+  streamHardTimeoutMs: (value) => normalizeInteger(value, "streamHardTimeoutMs", { min: 0, max: MAX_TIMER_MS }),
+  streamIdleTimeoutMs: (value) => normalizeInteger(value, "streamIdleTimeoutMs", { min: 0, max: MAX_TIMER_MS }),
+  titleTimeoutMs: (value) => normalizeInteger(value, "titleTimeoutMs", { min: 1, max: MAX_TIMER_MS }),
+  contextTrimChars: (value) => normalizeInteger(value, "contextTrimChars", { min: 0 }),
+  disabledModels: normalizeDisabledModels,
+  proxy: normalizeProxy,
+  contextWindow: (value) => normalizeInteger(value, "contextWindow", { min: 1 }),
+  cdpPort: (value) => normalizeInteger(value, "cdpPort", { min: 1, max: 65535 }),
+  orcatermExe: (value) => normalizeString(value, "orcatermExe", { allowEmpty: true, trim: true }),
+};
+
+/**
+ * 统一的 runtime 配置归一化入口。
+ *
+ * 初始 patch 与磁盘配置使用 strict:false：非法字段逐项忽略，保留默认/已有值。
+ * saveRuntime 与面板使用 strict:true：任一非法或未知字段都明确拒绝，不做静默过滤。
+ *
+ * @param {unknown} patch
+ * @param {{ strict?: boolean, allowedKeys?: string[] }} [options]
+ * @returns {Record<string, unknown>}
+ */
+export function normalizeRuntimePatch(patch, { strict = false, allowedKeys = RUNTIME_KEYS } = {}) {
+  if (!isRecord(patch)) invalidConfig("config", "必须是对象");
+  const normalized = {};
+  if (strict) {
+    for (const key of Object.keys(patch)) {
+      if (!allowedKeys.includes(key)) invalidConfig(key, "是不支持的配置字段");
+    }
+  }
+  for (const key of RUNTIME_KEYS) {
+    if (!hasOwn(patch, key)) continue;
+    if (!strict && patch[key] === undefined) continue;
+    try {
+      normalized[key] = RUNTIME_NORMALIZERS[key](patch[key]);
+    } catch (error) {
+      if (strict || !isRuntimeConfigError(error)) throw error;
+      // 磁盘/初始配置中的非法值不影响其他字段，保留默认值。
+    }
+  }
+  return normalized;
+}
+
+/** 面板 session 输入沿用完整 Cookie / 裸值提取规则，错误统一为可映射 400 的配置错误。 */
+function normalizeSessionCredential(value) {
+  if (typeof value !== "string") invalidConfig("cookie", "必须是字符串");
+  if (/[\x00-\x1f\x7f-\x9f]/.test(value)) {
+    invalidConfig("cookie", "格式不正确（含非法控制字符）");
+  }
+  let normalized;
+  try {
+    normalized = normalizeSessionCookie(value).cookie;
+  } catch (error) {
+    if (isRuntimeConfigError(error)) throw error;
+    invalidConfig("cookie", error?.message || "格式不正确，请粘贴 __Secure-ot_session 的值或完整 Cookie");
+  }
+  if (/[\x00-\x1f\x7f-\x9f]/.test(normalized)) {
+    invalidConfig("cookie", "格式不正确（含非法控制字符）");
+  }
+  return normalized;
+}
+
+/** 控制台凭证必须同时非空，并沿用 buildConsoleCookie 的控制字符规则。 */
+function normalizeConsoleCredentialPatch(patch) {
+  const normalized = normalizeRuntimePatch(patch, { strict: true, allowedKeys: ["uin", "skey"] });
+  for (const field of ["uin", "skey"]) {
+    const value = normalizeString(normalized[field], field, { trim: true });
+    if (/[;\s]/.test(value)) {
+      invalidConfig(field, "格式不正确（不能含空白或分号）");
+    }
+    try {
+      buildConsoleCookie({ [field]: value });
+    } catch {
+      invalidConfig(field, "格式不正确（含非法控制字符）");
+    }
+    normalized[field] = value;
+  }
+  return normalized;
+}
+
+function normalizeCustomModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return null;
+  const normalized = [];
+  for (const model of models) {
+    if (!isRecord(model) || typeof model.id !== "string" || !model.id.trim()) return null;
+    normalized.push({ ...model, id: model.id.trim() });
+  }
+  return normalized;
+}
+
+function defaultRuntime() {
+  return {
+    authMode: "auto",
+    desktopAuth: true,
+    cookie: "",
+    uin: "",
+    skey: "",
+    model: DEFAULT_MODELS[0].id,
+    // 历史全局档位：仅作旧配置兜底与迁移来源，实际下发以 reasoningEffortByModel 为准。
+    reasoningEffort: DEFAULT_REASONING_EFFORT,
+    // 按模型存储的档位选择：{ [modelId]: effort }。
+    reasoningEffortByModel: {},
+    showReasoning: true,
+    enableTools: true,
+    enableImages: true,
+    maxRetries: 2,
+    fallbackModel: "",
+    connectTimeoutMs: 60000,
+    // 单条 SSE 流的软预算：到点仍在活跃窗口内就自动续期（每次 +50%），累计受 streamHardTimeoutMs 约束。
+    // 0 表示不限制。
+    streamTotalTimeoutMs: 240000,
+    // 软预算续期累计的硬顶：超过它在活跃状态下也强制收口。0 表示不限制。
+    streamHardTimeoutMs: 1800000,
+    // SSE 空闲预算：多久没有任何字节到达算超时，与响应头超时彻底解耦。0 表示不限制。
+    streamIdleTimeoutMs: 120000,
+    // 标题辅助请求的独立超时：它不影响用户等正文，但拖太久标题一直空着。
+    titleTimeoutMs: 15000,
+    contextTrimChars: 0,
+    disabledModels: [],
+    proxy: "auto",
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    cdpPort: 9223,
+    orcatermExe: "",
+  };
+}
+
+// ---- 拆分后的局部模块（对外导出与调用关系保持不变）----
+import { createCgiClient } from "./cgi-api.js";
+import { credKey, createCredentialChain } from "./credential-chain.js";
+import { parseJwt } from "./jwt.js";
+import { createOAuthClient, LOCAL_REFRESH_UNAVAILABLE } from "./oauth-token.js";
+import { createProxyChannel } from "./proxy-channel.js";
+import { createTokenRegistry } from "./token-registry.js";
+
+export { parseJwt };
+
+
 
 /**
  * CDP 端口取值优先级：环境变量 ORCATERM_CDP_PORT > 面板配置 cdpPort > 默认 9223。
@@ -139,201 +453,138 @@ function credKey(cred) {
  */
 function resolveCdpPort(cfgValue) {
   const env = Number(process.env.ORCATERM_CDP_PORT);
-  if (Number.isInteger(env) && env > 0 && env <= 65535) return env;
-  const cfgP = Number(cfgValue);
-  if (Number.isInteger(cfgP) && cfgP > 0 && cfgP <= 65535) return cfgP;
+  if (Number.isSafeInteger(env) && env > 0 && env <= 65535) return env;
+  if (Number.isSafeInteger(cfgValue) && cfgValue > 0 && cfgValue <= 65535) return cfgValue;
   return 9223;
 }
 
 /**
  * 创建 Host 侧数据层。
  *
- * @param {{ config: object, warn: (msg: string) => void }} params
+ * @param {{ config: object, warn: (msg: string) => void,
+ *   getAttributionHeaders?: () => Record<string, string>,
+ *   onModelsUpdated?: () => void }} params
+ *   getAttributionHeaders 由宿主注入 dsh-llm 的 attributionHeaders；独立单测无需安装 dsh-llm。
+ *   onModelsUpdated 由宿主注入，仅在模型目录成功持久化后通知选择器刷新。
  */
-export function createService({ config, warn }) {
+export function createService({ config, warn, getAttributionHeaders = () => ({}), onModelsUpdated = () => {} }) {
   const cfg = config || {};
-  const configFile = cfg.configFile || join(homedir(), ".dsh", "orcaterm-connect-config.json");
-  const cookieFile = cfg.cookieFile || join(homedir(), ".dsh", "orcaterm-cookie.txt");
-  const cacheFile = join(homedir(), ".dsh", "orcaterm-token.json");
+  const configuredHome = typeof cfg.dshHome === "string" ? cfg.dshHome.trim() : "";
+  const envHome = typeof process.env.DSH_HOME === "string" ? process.env.DSH_HOME.trim() : "";
+  const dshHome = configuredHome || envHome || join(homedir(), ".dsh");
+  const configFile = cfg.configFile || join(dshHome, "orcaterm-connect-config.json");
+  const cookieFile = cfg.cookieFile || join(dshHome, "orcaterm-cookie.txt");
+  const cacheFile = join(dshHome, "orcaterm-token.json");
+  const refreshFile = join(dshHome, "orcaterm-connect-refresh.json");
+  const attachmentsDir = join(dshHome, "attachments");
+  const usageFile = join(dshHome, "orcaterm-connect-usage.json");
 
-  const usage = createUsageStore();
+  const usage = createUsageStore({ file: usageFile });
+
+  /** 最近一次档位收敛留下的可见提示（改写档位时不静默，面板据此展示提示条）。 */
+  let effortNotice = null;
 
   let runtime = {
-    authMode: typeof cfg.authMode === "string" ? cfg.authMode : "auto",
-    desktopAuth: cfg.desktopAuth !== false,
-    cookie: typeof cfg.cookie === "string" ? cfg.cookie : "",
-    uin: typeof cfg.uin === "string" ? cfg.uin : "",
-    skey: typeof cfg.skey === "string" ? cfg.skey : "",
-    model: cfg.model || DEFAULT_MODELS[0].id,
-    reasoningEffort: cfg.reasoningEffort || "high",
-    showReasoning: cfg.showReasoning !== false,
-    enableTools: cfg.enableTools !== false,
-    enableImages: cfg.enableImages !== false,
-    maxRetries: Number.isInteger(cfg.maxRetries) ? cfg.maxRetries : 2,
-    fallbackModel: typeof cfg.fallbackModel === "string" ? cfg.fallbackModel : "",
-    connectTimeoutMs: Number.isFinite(cfg.connectTimeoutMs) ? cfg.connectTimeoutMs : 60000,
-    // 标题辅助请求的独立超时：它不影响用户等正文，但拖太久标题一直空着。
-    titleTimeoutMs: Number.isFinite(cfg.titleTimeoutMs) ? cfg.titleTimeoutMs : 15000,
-    contextTrimChars: Number.isFinite(cfg.contextTrimChars) ? cfg.contextTrimChars : 200000,
-    disabledModels: Array.isArray(cfg.disabledModels)
-      ? cfg.disabledModels.filter((x) => typeof x === "string" && x)
-      : [],
-    models: Array.isArray(cfg.models) && cfg.models.length > 0 ? cfg.models : null,
-    proxy: typeof cfg.proxy === "string" ? cfg.proxy : "auto",
-    contextWindow: Number.isFinite(cfg.contextWindow) && cfg.contextWindow > 0
-      ? Math.floor(cfg.contextWindow)
-      : DEFAULT_CONTEXT_WINDOW,
-    cdpPort: resolveCdpPort(cfg.cdpPort),
-    orcatermExe: typeof cfg.orcatermExe === "string" ? cfg.orcatermExe : "",
+    ...defaultRuntime(),
+    ...normalizeRuntimePatch(cfg),
+    models: normalizeCustomModels(cfg.models),
   };
+  runtime.cdpPort = resolveCdpPort(runtime.cdpPort);
+  reconcileRuntimeModelSelection(runtime);
+  applyEffortCapabilities(runtime);
 
-  /** 生效代理 URL（""=直连）：auto → 环境变量 ORCATERM_PROXY 覆盖 → 系统代理；其余原样。 */
-  async function resolveProxy() {
-    const mode = String(runtime.proxy ?? "auto");
-    if (mode === "auto") {
-      const env = process.env.ORCATERM_PROXY || "";
-      if (env.trim()) return normalizeProxyUrl(env);
-      return normalizeProxyUrl(await detectSystemProxy());
-    }
-    if (mode === "none" || mode === "direct") return "";
-    return normalizeProxyUrl(mode);
-  }
-
-  let proxyFetchCache = null;
-  let proxyFetchCacheUrl = null;
-  /** 按 URL 记录「代理通道 5 分钟内已知不可用」：期间请求直接走直连，不再先试注定失败的代理。
-   *  只在*传输级*代理失败（连不上 / CONNECT 被拒 / 隧道断）时标记；HTTP 层失败不算。
-   *  换回活代理（auto 重新探到别的 URL）后不殃及新 URL。 */
-  let proxyDead = { url: "", until: 0 };
-  const PROXY_DEAD_TTL_MS = 5 * 60_000;
-  /** 可达性探测结果缓存（60 秒，面板轮询 /status 用）。 */
-  let proxyProbeCache = { url: "", at: 0, result: null };
-  let lastProxyDownWarnAt = 0;
-
-  /** 缓存 60 秒的代理可达性探测。 */
-  async function probeProxyCached(proxyUrl) {
-    const now = Date.now();
-    if (proxyProbeCache.url === proxyUrl && proxyProbeCache.result && now - proxyProbeCache.at < 60_000) {
-      return proxyProbeCache.result;
-    }
-    proxyProbeCache = { url: proxyUrl, at: now, result: await probeProxy(proxyUrl) };
-    return proxyProbeCache.result;
-  }
-
-  /**
-   * 上游请求统一入口：有代理且目标不在本机时走 CONNECT 隧道，否则直连。
-   *
-   * 代理通道本身断了（ECONNREFUSED / CONNECT 被拒 / 隧道中途断，即代理软件没开、
-   * 端口换了这类情况）：同一请求内自动降级直连，并把该代理标记 5 分钟「已知不可用」；
-   * 直连也失败时抛出同时说明两边的组合错误（fake-ip 机器上直连必挂，提示用户启动代理软件）。
-   */
-  async function upstreamFetch(url, options = {}) {
-    const proxyUrl = await resolveProxy();
-    if (!proxyUrl || shouldBypassProxy(url)) return fetch(url, options);
-    if (proxyFetchCacheUrl !== proxyUrl) {
-      proxyFetchCache = createProxyFetch(proxyUrl);
-      proxyFetchCacheUrl = proxyUrl;
-    }
-
-    const tryDirect = async (reason) => {
-      try {
-        return await fetch(url, options);
-      } catch (directError) {
-        if (directError?.name === "AbortError") throw directError; // 用户中止不包装
-        const err = new Error(
-          `代理 ${proxyUrl} 不可用（${reason}），直连也失败（${describeNetError(directError)}）。` +
-            `请启动你的代理软件（Clash/mihomo 等）；若本机不走 fake-ip，可在面板把出站代理设为 none。`,
-        );
-        err.proxyFallback = true;
-        err.cause = directError;
-        throw err;
-      }
-    };
-
-    if (proxyDead.url === proxyUrl && Date.now() < proxyDead.until) {
-      return tryDirect("近期连接失败，降级中");
-    }
-    try {
-      return await proxyFetchCache(url, options);
-    } catch (proxyError) {
-      if (!isProxyTransportError(proxyError)) throw proxyError; // HTTP 层 / 中止：原样抛出
-      proxyDead = { url: proxyUrl, until: Date.now() + PROXY_DEAD_TTL_MS };
-      if (Date.now() - lastProxyDownWarnAt > 2 * 60_000) {
-        lastProxyDownWarnAt = Date.now();
-        warn?.(`orcaterm: 代理 ${proxyUrl} 通道不可用（${describeNetError(proxyError)}），${PROXY_DEAD_TTL_MS / 60_000} 分钟内自动改走直连`);
-      }
-      return tryDirect(describeNetError(proxyError));
-    }
-  }
+  // 代理与出站 fetch：状态与降级策略由 proxy-channel.js 持有。
+  const proxyChannel = createProxyChannel({ getProxyMode: () => runtime.proxy, warn });
+  const { probeProxyCached, resolveProxy, resolveProxySelection, upstreamFetch } = proxyChannel;
 
   let lastCall = null;
+  /** 宿主工具数组结构指纹：只在首轮采样（见 tool-shape.js），这里常驻以免被后续 lastCall 覆盖。 */
+  let toolShapeSample = null;
   let cached = null;
   /** 最近一次 acquireToken 的结果，供 snapshot 只读展示（避免再次触发续期）。 */
   let lastAuth = null;
-  /** 最近一次 OAuth 续期诊断（是否轮换了 refresh token 等）。 */
-  let lastRefresh = null;
-  /** 并发去重：credKey -> Promise。 */
+  /** 并发去重：credKey + 归一化代理 -> Promise。 */
   const refreshing = new Map();
   let loaded = false;
-  let desktopSnapshot = null;
-  let desktopSnapshotAt = 0;
-  let cdpSnapshot = null;
-  let cdpSnapshotAt = 0;
-  /** 凭证候选失效冷却：key -> { until, reason }。仅内存，不写盘。 */
+  let loading = null;
+  let saveQueue = Promise.resolve();
+  /** 凭证与代理出站冷却：复合 key -> { until, reason }。仅内存，不写盘。 */
   const cooldowns = new Map();
-  /**
-   * 被上游明确拒绝的 token 指纹：fp -> { until, reason }。仅内存，不写盘。
-   *
-   * 与 cooldowns 的分工：cooldowns 记「这个来源取不到 token」，这里记「这枚 token 被服务端判无效」。
-   * 桌面端 AuthStore 只看本地 JWT exp 就报 token fresh、skip refresh，服务端却已作废整个会话，
-   * 于是续期后 chain 仍会把同一枚废 token 透传上来 —— 用它去重，避免反复重试同一枚 token
-   * 并给出误导性的「自动续期后仍被拒绝」。
-   */
-  const rejectedTokens = new Map();
-  /** 被拒 token 的观察期：30 分钟内不再透传；重新登录会换出新 token（指纹不同），不受影响。 */
-  const REJECTED_TTL_S = 1800;
 
-  /** token 指纹（sha256 前 16 位，只用于比对，不落盘、不外泄）。 */
-  function tokenFingerprint(token) {
-    const t = String(token || "");
-    if (!t) return "";
-    return createHash("sha256").update(t).digest("hex").slice(0, 16);
+  function proxyScopeKey(proxyMode) {
+    const mode = String(proxyMode ?? runtime.proxy ?? "auto");
+    return mode === "direct" ? "none" : mode;
   }
 
-  /**
-   * 上游拒绝某枚 token 时登记（由 index.js 收到 10050000 / 401 等凭证错误时调用）。
-   *
-   * @param {string} token 被拒绝的 token。
-   * @param {string} [reason] 拒绝原因（写进诊断信息与冷却原因）。
-   * @returns {string|null} token 指纹；token 为空时返回 null。
-   */
-  function markTokenRejected(token, reason = "") {
-    const fp = tokenFingerprint(token);
-    if (!fp) return null;
-    rejectedTokens.set(fp, {
-      until: Math.floor(Date.now() / 1000) + REJECTED_TTL_S,
-      reason: String(reason || "上游拒绝"),
-    });
-    return fp;
+  function credentialCooldownKey(key) {
+    return `credential\u0000${key}`;
   }
 
-  /** 该 token 是否仍在被上游拒绝的观察期内；是则返回登记项，否则 null。 */
-  function isTokenRejected(token) {
-    const fp = tokenFingerprint(token);
-    if (!fp) return null;
-    const hit = rejectedTokens.get(fp);
+  function proxyCooldownKey(key, proxyMode) {
+    return `proxy\u0000${proxyScopeKey(proxyMode)}\u0000${key}`;
+  }
+
+  function activeCooldown(key, proxyMode, now = Math.floor(Date.now() / 1000)) {
+    return [
+      cooldowns.get(credentialCooldownKey(key)),
+      cooldowns.get(proxyCooldownKey(key, proxyMode)),
+    ].find((entry) => entry && entry.until > now);
+  }
+
+  function proxyEgressKey(selection) {
+    const url = String(selection?.url || "");
+    if (!url) return "direct";
+    return createHash("sha256")
+      .update(`${selection?.allowDirectFallback === true ? "fallback" : "closed"}\u0000${url}`)
+      .digest("hex")
+      .slice(0, 16);
+  }
+
+  function isProxyEgressFailure(error) {
+    if (!error) return false;
+    if (
+      error.code === "ERR_PROXY_AUTHENTICATION"
+      || error.cause?.code === "ERR_PROXY_AUTHENTICATION"
+      || error.proxyRequestSent
+      || error.cause?.proxyRequestSent
+      || isProxyTransportError(error.cause)
+      || isProxyTransportError(error)
+    ) return true;
+    if (Array.isArray(error.errors) && error.errors.some(isProxyEgressFailure)) return true;
+    return !(error.credentialCode || credentialErrorCode("", error?.message || ""));
+  }
+
+  function clearCredentialCooldowns() {
+    for (const key of cooldowns.keys()) {
+      if (key.startsWith("credential\u0000")) cooldowns.delete(key);
+    }
+  }
+
+  function getProxyCooldown(cred, proxyMode, now = Math.floor(Date.now() / 1000)) {
+    if (!cred) return null;
+    const key = proxyCooldownKey(credKey(cred), proxyMode);
+    const hit = cooldowns.get(key);
     if (!hit) return null;
-    if (hit.until <= Math.floor(Date.now() / 1000)) {
-      rejectedTokens.delete(fp);
+    if (hit.until <= now) {
+      cooldowns.delete(key);
       return null;
     }
     return hit;
   }
 
-  /** 桌面端快照 TTL：60 秒，避免一直读盘，也能在重新登录后较快恢复。 */
-  const DESKTOP_SNAPSHOT_TTL_MS = 60_000;
-  /** CDP 活 token 缓存 TTL：30 秒（够一次请求用，又不至于拿到太旧的）。 */
-  const CDP_TTL_MS = 30_000;
+  function recordProxyFailure(cred, proxyMode, error) {
+    if (!cred || !isProxyEgressFailure(error)) return false;
+    cooldowns.set(proxyCooldownKey(credKey(cred), proxyMode), {
+      until: Math.floor(Date.now() / 1000) + 60,
+      reason: error?.message || "代理出口失败",
+    });
+    return true;
+  }
+
+  // 上游 token 拒绝登记：指纹与 TTL 由 token-registry.js 持有。
+  const tokenRegistry = createTokenRegistry();
+  const { isTokenRejected, markTokenRejected, tokenFingerprint } = tokenRegistry;
+
   /** CDP 端口/安装位置探测缓存 TTL：60 秒（面板状态展示用，不频繁起 PowerShell）。 */
   const CDP_STATUS_TTL_MS = 60_000;
   let cdpStatusCache = null;
@@ -341,52 +592,229 @@ export function createService({ config, warn }) {
 
   /** 当前生效的 CDP 端口（面板配置可改，改完立即生效）。 */
   function cdpPortNow() {
-    const n = Number(runtime.cdpPort);
-    return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 9223;
+    return resolveCdpPort(runtime.cdpPort);
+  }
+
+  function safeProxyUrl(value) {
+    const raw = String(value ?? "");
+    if (!raw || raw === "direct" || raw === "auto") return raw;
+    try {
+      const url = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
+      url.username = "";
+      url.password = "";
+      url.search = "";
+      url.hash = "";
+      return url.origin;
+    } catch {
+      return "configured";
+    }
   }
 
   function noteCall(info) {
     lastCall = { at: new Date().toISOString(), ...info };
+    if (lastCall.upstreamProxy) lastCall.upstreamProxy = safeProxyUrl(lastCall.upstreamProxy);
+    // 结构指纹只由首轮产生：pin 在 service 级，后续请求不会把它冲掉，面板可长期查看。
+    if (!toolShapeSample && info && info.toolShape) toolShapeSample = info.toolShape;
+  }
+
+  function getPublicRuntime() {
+    const safe = { ...runtime };
+    delete safe.cookie;
+    delete safe.uin;
+    delete safe.skey;
+    if (safe.proxy) safe.proxy = safeProxyUrl(safe.proxy);
+    return safe;
+  }
+
+  function getPublicLastCall() {
+    if (!lastCall) return null;
+    const { lastToolCall, ...safe } = lastCall;
+    return lastToolCall ? { ...safe, lastToolCall: { name: lastToolCall.name } } : safe;
   }
 
   /** 合并磁盘配置（磁盘覆盖 patch 初始值）。 */
-  async function ensureLoaded() {
-    if (loaded) return;
-    loaded = true;
+  async function readDiskRuntime() {
     try {
       const disk = JSON.parse(await readFile(configFile, "utf8"));
-      if (!disk || typeof disk !== "object") return;
-      for (const key of RUNTIME_KEYS) {
-        if (disk[key] === undefined) continue;
-        if (key === "disabledModels") {
-          if (Array.isArray(disk[key])) runtime.disabledModels = disk[key].filter((x) => typeof x === "string" && x);
-        } else if (key === "models") {
-          if (Array.isArray(disk[key]) && disk[key].length > 0) runtime.models = disk[key];
-        } else {
-          runtime[key] = disk[key];
-        }
-      }
+      if (!isRecord(disk)) return {};
+      const normalized = normalizeRuntimePatch(disk);
+      const merged = {
+        model: runtime.model,
+        fallbackModel: runtime.fallbackModel,
+        disabledModels: runtime.disabledModels,
+        ...normalized,
+      };
+      reconcileRuntimeModelSelection(merged);
+      applyEffortCapabilities(merged);
+      return merged;
     } catch {
-      // 没有磁盘配置是正常情况
+      return {};
     }
   }
 
-  /** 把运行时配置写回磁盘（只写白名单字段）。 */
-  async function saveRuntime(patch = {}) {
+  function ensureLoaded() {
+    if (loaded) return Promise.resolve();
+    if (loading) return loading;
+    loading = (async () => {
+      Object.assign(runtime, await readDiskRuntime());
+      reconcileRuntimeModelSelection(runtime);
+      applyEffortCapabilities(runtime);
+      loaded = true;
+      loading = null;
+    })();
+    return loading;
+  }
+
+  function reconcileRuntimeModelSelection(target) {
+    const models = allModels();
+    if (models.length === 0) return;
+    const customCatalog = Array.isArray(runtime.models) && runtime.models.length > 0;
+    const disabledModels = new Set(target.disabledModels || []);
+    let enabled = models.filter((model) => !disabledModels.has(model.id));
+    if (enabled.length === 0) {
+      disabledModels.delete(models[0].id);
+      enabled = [models[0]];
+    }
+    const selectedKnown = models.some((model) => model.id === target.model);
+    if ((customCatalog && !selectedKnown) || (selectedKnown && disabledModels.has(target.model))) {
+      target.model = enabled[0]?.id || "";
+    }
+    if (target.fallbackModel && disabledModels.has(target.fallbackModel)) target.fallbackModel = "";
+    target.disabledModels = [...disabledModels];
+  }
+
+  /**
+   * 按模型能力收敛档位（不静默改写：每次改写都会留下可见提示）。
+   *
+   * - 历史全局 reasoningEffort：medium 迁移为 high，集合外的脏数据落默认档；
+   * - reasoningEffortByModel 每一项按该模型 efforts 复核，越界取该模型默认档。
+   *
+   * @param {object} target 待收敛的 runtime（内存对象或即将落盘的合并结果）。
+   * @returns {{ model: string, field: string, from: string, to: string, reason: string }[]} 本次改写清单。
+   */
+  function applyEffortCapabilities(target) {
+    const models = allModels();
+    const notices = [];
+    const applyNotice = (item) => {
+      if (!item || item.from === item.to) return;
+      notices.push(item);
+    };
+
+    const legacyValue = typeof target.reasoningEffort === "string" ? target.reasoningEffort : "";
+    const legacyModel = findModel(models, target.model);
+    const legacyResolved = resolveEffortForModel(legacyModel, legacyValue);
+    if (legacyResolved.effort !== legacyValue.trim().toLowerCase()) {
+      // 空值只是补默认档，不算改写用户选择，不产生提示噪音；有值才提示。
+      if (legacyValue.trim()) {
+        notices.push({
+          model: target.model || "",
+          field: "reasoningEffort",
+          from: legacyValue,
+          to: legacyResolved.effort,
+          reason: legacyResolved.migrated ? "legacy-medium" : "capability",
+        });
+      }
+      target.reasoningEffort = legacyResolved.effort;
+    }
+
+    const stored = isRecord(target.reasoningEffortByModel) ? target.reasoningEffortByModel : {};
     const next = {};
-    for (const key of RUNTIME_KEYS) next[key] = runtime[key];
-    Object.assign(next, patch);
-    for (const [key, value] of Object.entries(patch)) {
-      if (RUNTIME_KEYS.includes(key)) runtime[key] = value;
+    for (const [id, value] of Object.entries(stored)) {
+      const resolved = resolveEffortForModel(findModel(models, id), value);
+      next[id] = resolved.effort;
+      applyNotice({
+        model: id,
+        field: "reasoningEffortByModel",
+        from: String(value ?? ""),
+        to: resolved.effort,
+        reason: resolved.migrated ? "legacy-medium" : "capability",
+      });
     }
-    await ensureLoaded();
-    try {
+    target.reasoningEffortByModel = next;
+
+    if (notices.length > 0) effortNotice = { at: new Date().toISOString(), items: notices };
+    return notices;
+  }
+
+  /**
+   * 解析某模型最终下发的档位：优先该模型的显式配置，其次历史全局值兜底，最后模型默认档。
+   *
+   * @param {string} [modelId] 模型 id，缺省取当前模型。
+   * @param {unknown} [override] 调用方显式指定（如 DSH 传入的 options.reasoningEffort）。
+   * @returns {{ model: string, effort: string, source: string, fallback: boolean }}
+   */
+  function resolveEffort(modelId, override) {
+    const selected = typeof modelId === "string" && modelId.trim() ? modelId.trim() : runtime.model;
+    const meta = findModel(allModels(), selected);
+    const stored = isRecord(runtime.reasoningEffortByModel) ? runtime.reasoningEffortByModel : {};
+    const hasOverride = typeof override === "string" && override.trim() !== "";
+    const hasStored = typeof stored[selected] === "string" && stored[selected] !== "";
+    const candidate = hasOverride ? override : hasStored ? stored[selected] : runtime.reasoningEffort;
+    const resolved = resolveEffortForModel(meta, candidate);
+    return {
+      model: selected,
+      effort: resolved.effort,
+      source: hasOverride ? "override" : hasStored ? "model" : "global",
+      fallback: resolved.fallback,
+    };
+  }
+
+  /** 最近一次档位收敛提示；无提示返回 null（面板据此决定是否显示提示条）。 */
+  function getEffortNotice() {
+    return effortNotice;
+  }
+
+  /** 显式保存时，当前模型与备用模型都不得指向已停用模型。 */
+  function validateRuntimeModelSelection(config) {
+    const disabledModels = new Set(config.disabledModels);
+    if (config.model && disabledModels.has(config.model)) {
+      invalidConfig("model", "不能指向已停用的模型");
+    }
+    if (config.fallbackModel && disabledModels.has(config.fallbackModel)) {
+      invalidConfig("fallbackModel", "不能指向已停用的模型");
+    }
+  }
+
+  /** 文件锁内的合并、校验与提交；derivePatch 可基于刚重读的磁盘状态计算补丁。 */
+  function saveRuntimeInLock(patch, derivePatch) {
+    return withFileLock(`${configFile}.lock`, async () => {
+      const disk = await readDiskRuntime();
+      const next = {};
+      for (const key of RUNTIME_KEYS) next[key] = runtime[key];
+      Object.assign(next, disk, patch);
+      const derivedPatch = derivePatch?.(next);
+      if (derivedPatch) Object.assign(next, derivedPatch);
+      const normalized = normalizeRuntimePatch(next, { strict: true });
+      applyEffortCapabilities(normalized);
+      validateRuntimeModelSelection(normalized);
       await mkdir(dirname(configFile), { recursive: true });
-      await writeFile(configFile, JSON.stringify(next, null, 2), "utf8");
+      await writeFileAtomic(configFile, JSON.stringify(normalized, null, 2), 0o600);
+      const desktopAuthChanged = normalized.desktopAuth !== runtime.desktopAuth;
+      Object.assign(runtime, normalized);
+      if (desktopAuthChanged) resetCredentialSnapshots();
+      return runtime;
+    });
+  }
+
+  /** 同一进程内串行保存；锁内仍会重读磁盘并合并其它进程的更新。 */
+  function enqueueRuntimeSave(patch, derivePatch) {
+    const task = saveQueue.then(async () => {
+      await ensureLoaded();
+      return saveRuntimeInLock(patch, derivePatch);
+    });
+    saveQueue = task.catch(() => {});
+    return task;
+  }
+
+  /** 把运行时配置写回磁盘（只写白名单字段）。 */
+  function saveRuntime(patch = {}) {
+    let normalizedPatch;
+    try {
+      normalizedPatch = normalizeRuntimePatch(patch, { strict: true });
     } catch (error) {
-      warn?.(`orcaterm: 配置写入失败：${error?.message ?? error}`);
+      return Promise.reject(error);
     }
-    return runtime;
+    return enqueueRuntimeSave(normalizedPatch);
   }
 
   function allModels() {
@@ -398,9 +826,10 @@ export function createService({ config, warn }) {
         free: Boolean(m.free),
         note: m.note || "",
         noVision: Boolean(m.noVision),
+        ...reasoningCapabilitiesOf(m),
       }));
     }
-    return DEFAULT_MODELS.map((m) => ({ ...m }));
+    return DEFAULT_MODELS.map((m) => ({ ...m, ...reasoningCapabilitiesOf(m) }));
   }
 
   function isDisabled(id) {
@@ -413,16 +842,30 @@ export function createService({ config, warn }) {
 
   /** 启用 / 停用某个模型。 */
   async function setModelEnabled(id, enabled) {
-    const set = new Set(runtime.disabledModels);
-    if (enabled) set.delete(id);
-    else set.add(id);
-    runtime.disabledModels = [...set];
-
-    // 默认模型或备用模型被停用时，静默回退到第一个可用模型
-    if (isDisabled(runtime.model)) runtime.model = enabledModels()[0]?.id || "";
-    if (runtime.fallbackModel && isDisabled(runtime.fallbackModel)) runtime.fallbackModel = "";
-
-    await saveRuntime();
+    if (typeof id !== "string" || !id.trim()) invalidConfig("id", "必须是非空模型 id 字符串");
+    if (typeof enabled !== "boolean") invalidConfig("enabled", "必须是布尔值");
+    id = id.trim();
+    await enqueueRuntimeSave({}, (next) => {
+      const disabledModels = new Set(next.disabledModels);
+      const models = allModels();
+      if (!enabled && !disabledModels.has(id) && models.filter((model) => !disabledModels.has(model.id)).length <= 1) {
+        invalidConfig("disabledModels", "至少需要保留一个启用模型");
+      }
+      if (enabled) disabledModels.delete(id);
+      else disabledModels.add(id);
+      const model = disabledModels.has(next.model)
+        ? models.find((candidate) => !disabledModels.has(candidate.id))?.id || ""
+        : next.model;
+      const fallbackModel = next.fallbackModel && disabledModels.has(next.fallbackModel) ? "" : next.fallbackModel;
+      return { disabledModels: [...disabledModels], model, fallbackModel };
+    });
+    // dsh-llm 的 llm/models-updated 是 emit 模式通知；必须先完成写盘和 runtime 提交。
+    // 通知失败只记录告警，不能把已经成功的保存误报成失败。
+    try {
+      onModelsUpdated();
+    } catch (error) {
+      warn(`orcaterm: 模型目录已保存，但通知宿主刷新失败：${error?.message ?? error}`);
+    }
     return {
       disabledModels: runtime.disabledModels,
       model: runtime.model,
@@ -430,319 +873,41 @@ export function createService({ config, warn }) {
     };
   }
 
-  // ---------------- 凭证 ----------------
+  // 凭证候选链：探测、合并与排序由 credential-chain.js 完成，service 只负责续期与取用。
+  const credentialChain = createCredentialChain({
+    getRuntime: () => runtime,
+    cdpPortNow,
+    cookieFile,
+  });
+  const {
+    detectDesktop,
+    detectLiveToken,
+    resetCdpSnapshot,
+    resetCredentialSnapshots,
+    resolveCredential,
+    resolveCredentialChain,
+  } = credentialChain;
 
-  /** 尝试从运行中的桌面端（CDP 调试端口）拿最新的活 token；失败返回 null。 */
-  async function detectLiveToken({ fresh = false } = {}) {
-    const now = Date.now();
-    if (!fresh && cdpSnapshot && now - cdpSnapshotAt < CDP_TTL_MS) return cdpSnapshot;
-    const live =
-      runtime.desktopAuth === false
-        ? null
-        : await harvestDesktopLiveToken({ port: cdpPortNow() });
-    cdpSnapshot = live;
-    cdpSnapshotAt = now;
-    return live;
-  }
-
-  async function detectDesktop() {
-    const now = Date.now();
-    if (desktopSnapshot && now - desktopSnapshotAt < DESKTOP_SNAPSHOT_TTL_MS) return desktopSnapshot;
-    const paths = desktopCandidatePaths();
-    const oauth = runtime.desktopAuth === false ? null : await harvestDesktopOAuth();
-    const cookies = runtime.desktopAuth === false ? null : await harvestDesktopCookies();
-    desktopSnapshot = {
-      paths,
-      oauth,
-      cookies,
-      live: null,
-      enabled: runtime.desktopAuth !== false,
-    };
-    desktopSnapshotAt = now;
-    return desktopSnapshot;
-  }
-
-  /**
-   * 解析凭证候选链（按优先级）。
-   *
-   * auto：手动 session → 桌面端（CDP 活 token > data.bin oauth > 桌面 session > 桌面 console）→ 磁盘 session
-   * desktop：仅桌面端（默认不越模式降级）
-   * session / console：单候选
-   *
-   * @returns {Promise<object[]>} 凭证对象数组，已去重、过滤空值。
-   */
-  async function resolveCredentialChain() {
-    const mode = String(runtime.authMode || "auto").toLowerCase();
-    const envCookie = process.env.ORCATERM_COOKIE || process.env.ORCATERM_SESSION || "";
-    const chain = [];
-    const seen = new Set();
-    const push = (cred) => {
-      if (!cred) return;
-      const key = credKey(cred);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      chain.push(cred);
-    };
-
-    if (mode === "console") {
-      const cookie = buildConsoleCookie({ uin: runtime.uin, skey: runtime.skey });
-      if (cookie) push({ mode: "console", cookie, uin: runtime.uin || "", skey: runtime.skey || "", source: "patch" });
-      return chain;
-    }
-
-    if (mode === "session") {
-      const raw = runtime.cookie || envCookie || (await readTextFile(cookieFile));
-      if (raw && raw.trim()) {
-        try {
-          const { cookie } = normalizeSessionCookie(raw);
-          push({ mode: "session", cookie, source: runtime.cookie ? "patch" : envCookie ? "env" : "file" });
-        } catch {}
-      }
-      return chain;
-    }
-
-    // auto：显式配置优先
-    if (runtime.cookie || envCookie) {
-      try {
-        const { cookie } = normalizeSessionCookie(runtime.cookie || envCookie);
-        push({ mode: "session", cookie, source: runtime.cookie ? "patch" : "env" });
-      } catch {}
-    }
-
-    const d = await detectDesktop();
-
-    if (mode === "desktop") {
-      // 桌面端：data.bin OAuth（带 refresh，能自动跟上 2 小时轮换）在前；
-      // CDP 活 token 是救援通道（data.bin 的 refresh token 被服务端轮换失效时顶上）。
-      if (d.oauth) push({ ...d.oauth, source: d.oauth.source });
-      const live = await detectLiveToken();
-      if (live && live.token) push({ ...live, source: live.source });
-      return chain;
-    }
-
-    // auto：data.bin OAuth 优先（账号稳定、自动续期），CDP 活 token 其次（救援），
-    // 再退回桌面 session / console / 磁盘 cookie。
-    if (d.oauth) push({ ...d.oauth, source: d.oauth.source });
-    const live = await detectLiveToken();
-    if (live && live.token) push({ ...live, source: live.source });
-
-    if (d.cookies?.session) {
-      try {
-        const { cookie } = normalizeSessionCookie(d.cookies.session);
-        push({ mode: "session", cookie, source: `desktop:${d.cookies.path}` });
-      } catch {}
-    }
-
-    if (d.cookies?.uin && d.cookies?.skey) {
-      push({
-        mode: "console",
-        cookie: buildConsoleCookie(d.cookies),
-        uin: d.cookies.uin,
-        skey: d.cookies.skey,
-        p_skey: d.cookies.p_skey,
-        source: `desktop:${d.cookies.path}`,
-      });
-    }
-
-    const fileRaw = await readTextFile(cookieFile);
-    if (fileRaw.trim()) {
-      try {
-        const { cookie } = normalizeSessionCookie(fileRaw);
-        push({ mode: "session", cookie, source: "file" });
-      } catch {}
-    }
-
-    return chain;
-  }
-
-  /** 取第一个候选（兼容旧调用）。 */
-  async function resolveCredential() {
-    const chain = await resolveCredentialChain();
-    return chain[0] || null;
-  }
-
-  /** 调 OAuthRefreshToken 换桌面端 token。 */
-  async function refreshOAuthToken(cred) {
-    const overrideFile = join(homedir(), ".dsh", "orcaterm-connect-refresh.json");
-    const readOverride = async () => {
-      try {
-        const raw = JSON.parse(await readFile(overrideFile, "utf8"));
-        return typeof raw?.token === "string" && raw.token ? raw : null;
-      } catch {
-        return null;
-      }
-    };
-    let override = await readOverride();
-
-    const attempt = async (refreshToken) => {
-      let res;
-      try {
-        res = await upstreamFetch(REFRESH_URL, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: "https://orcaterm.com",
-            referer: "https://orcaterm.com/",
-            "user-agent": UA,
-          },
-          body: JSON.stringify({
-            action: "OAuthRefreshToken",
-            data: { accessToken: cred.token, ...(refreshToken ? { refreshToken } : {}) },
-          }),
-          timeoutMs: 30000,
-        });
-      } catch (error) {
-        throw new Error(`无法连接 ${REFRESH_URL}：${error?.message ?? error}`);
-      }
-
-      const text = await res.text();
-      let json;
-      try { json = JSON.parse(text); } catch { throw new Error(`续期响应不是 JSON：${text.slice(0, 160)}`); }
-
-      const r = json?.data?.Response;
-      if (!r || r.Error || (r.Code != null && r.Code !== 0)) {
-        const code = String(r?.Error?.Code ?? r?.Error?.Message ?? r?.Message ?? "");
-        // 上游明确 INVALID_REFRESH_TOKEN：加密 refresh token 已被服务端作废，任何续期组合都不可能成功，
-        // 提示必须直指「重新登录」，不能让用户误以为是偶发失败再等等看。
-        const dead = /invalid[_\s-]?refresh[_\s-]?token/i.test(code) || /invalid[_\s-]?refresh/i.test(String(r?.Error?.Message ?? ""));
-        const head = `凭证续期失败（${r?.Error?.Message || r?.Message || `Code ${r?.Code}`}）${dead ? "，服务端返回 INVALID_REFRESH_TOKEN" : ""}`;
-        throw new Error(
-          dead
-            ? `${head}：桌面端的 access / refresh token 已被服务端整体作废，插件无法再自动续期。唯一的办法是在 OrcaTerm 窗口退出登录 → 重新登录（微信扫码），登录成功后插件自动跟上，无需改配置。`
-            : `${head}。续期未成功，可能 OrcaTerm 自身登录态已失效 —— 请在 OrcaTerm 窗口重新登录一次；或改用网页 Cookie。`
-        );
-      }
-      if (!r.AccessToken) throw new Error(`续期未返回 token：${text.slice(0, 160)}`);
-
-      const payload = parseJwt(r.AccessToken);
-      const exp = payload?.exp ?? Math.floor(Date.now() / 1000) + Number(r.ExpiresIn || 7200);
-      return {
-        token: r.AccessToken,
-        exp,
-        userId: payload?.userId ?? cred.userId,
-        newRefreshToken: typeof r.RefreshToken === "string" && r.RefreshToken ? r.RefreshToken : null,
-        responseKeys: Object.keys(r),
-      };
-    };
-
-    let next;
-    try {
-      // 两个字段一起发：access token 过期但 refresh token 仍有效时也能续上。
-      next = await attempt(cred.refreshToken || "");
-    } catch (firstError) {
-      // refresh token 可能已被轮换（data.bin 不更新）：用上次成功续期保存的新 refresh token 再试一次。
-      if (override && override.token !== cred.refreshToken) {
-        try {
-          next = await attempt(override.token);
-          override = null;
-        } catch (secondError) {
-          throw new Error(`${firstError.message}；且回退的 refresh token 也失败：${secondError.message}`);
-        }
-      } else {
-        throw firstError;
-      }
-    }
-
-    if (next.newRefreshToken && next.newRefreshToken !== cred.refreshToken) {
-      // 服务端轮换了 refresh token：落盘保存，供 data.bin 里的旧值失效后回退。
-      override = { token: next.newRefreshToken, at: Date.now() };
-      try {
-        await mkdir(dirname(overrideFile), { recursive: true });
-        await writeFile(overrideFile, JSON.stringify(override), "utf8");
-      } catch {
-        override = null;
-      }
-    }
-    lastRefresh = {
-      at: new Date().toISOString(),
-      rotated: Boolean(next.newRefreshToken),
-      responseKeys: next.responseKeys,
-    };
-    return next;
-  }
-
-  /**
-   * 把续期结果回写桌面端 data.bin（仅在服务端轮换了新 refresh token 时）。
-   *
-   * 服务端换 token 会同时轮换 refresh token，而桌面端自己仍保存旧值；插件若只把新 token
-   * 放在自己这边，桌面端下次刷新就会失败并掉登录（用户视角：在插件里用过之后，
-   * OrcaTerm 的会话/登录态就断了）。因此这里做「读-改-写」：只覆盖 token 相关键、
-   * 保留其它字段，临时文件 + rename 原子替换。
-   */
-  async function persistDesktopOAuthTokens(source, next) {
-    const path = String(source || "");
-    if (!path.toLowerCase().endsWith("data.bin")) return false;
-    let json;
-    try {
-      json = JSON.parse(await readFile(path, "utf8"));
-    } catch {
-      return false;
-    }
-    if (!json || typeof json !== "object") return false;
-
-    const exp = Number(next.exp);
-    if (!Number.isFinite(exp)) return false;
-    const expMs = exp > 1e12 ? Math.floor(exp) : Math.floor(exp * 1000);
-    const unchanged =
-      (next.token ? json.oauth_access_token === next.token : true) &&
-      (next.newRefreshToken ? json.oauth_refresh_token_v2 === next.newRefreshToken : true) &&
-      Number(json.oauth_expires_at) === expMs;
-    if (unchanged) return false;
-
-    if (next.token) json.oauth_access_token = next.token;
-    if (next.newRefreshToken) json.oauth_refresh_token_v2 = next.newRefreshToken;
-    json.oauth_expires_at = expMs;
-    if (next.userId != null && String(next.userId)) json.userId = String(next.userId);
-
-    const tmp = `${path}.tmp-${process.pid}`;
-    await writeFile(tmp, JSON.stringify(json), "utf8");
-    await rename(tmp, path);
-    return true;
-  }
-
-  /** 用 __Secure-ot_session 换 AccessToken。 */
-  async function issueSessionToken(cred) {
-    let res;
-    try {
-      res = await upstreamFetch(ISSUE_URL, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          origin: ORIGIN,
-          referer: `${ORIGIN}/terminal`,
-          "user-agent": UA,
-          cookie: cred.cookie,
-        },
-        body: JSON.stringify({ action: "OAuthIssueAccessToken", data: {} }),
-        timeoutMs: 30000,
-      });
-    } catch (error) {
-      throw new Error(`无法连接 ${ORIGIN}：${error?.message ?? error}`);
-    }
-
-    const text = await res.text();
-    let json;
-    try { json = JSON.parse(text); } catch { throw new Error(`续期响应不是 JSON：${text.slice(0, 160)}`); }
-
-    const r = json?.data?.Response;
-    if (!r || r.Error) {
-      throw new Error(`凭证续期失败（${r?.Error?.Message || text.slice(0, 120)}）。可能是登录状态已过期 —— 请重新获取 __Secure-ot_session。`);
-    }
-    if (!r.AccessToken) throw new Error(`续期未返回 token：${text.slice(0, 160)}`);
-
-    const payload = parseJwt(r.AccessToken);
-    const exp = payload?.exp ?? Math.floor(Date.now() / 1000) + Number(r.ExpiresIn || 7200);
-    return { token: r.AccessToken, exp, userId: payload?.userId };
-  }
+  // OAuth 续期与会话换 token：「上次续期」诊断随 oauth-token.js 保存。
+  const oauthClient = createOAuthClient({ upstreamFetch, warn, overrideFile: refreshFile });
+  const {
+    getLastRefresh,
+    issueSessionToken,
+    persistDesktopOAuthTokens,
+    refreshOAuthToken,
+    resetLastRefresh,
+  } = oauthClient;
 
   /**
    * 取某个凭证的可用 token（缓存 + 提前 10 分钟续期 + 并发去重）。
    *
    * @param {boolean} force 是否强制续期。
    * @param {object} [credOverride] 指定凭证（降级链用）；缺省取首个候选。
+   * @param {string} [proxyMode] 本次调用绑定的代理模式；省略时使用实时配置。
    * @returns {Promise<{ cred: object, token: string|null, userId: string }>}
    */
-  async function ensureToken(force = false, credOverride = null) {
+  async function ensureToken(force = false, credOverride = null, proxyMode) {
+    const boundProxyMode = proxyMode === undefined ? runtime.proxy : proxyMode;
     const cred = credOverride || (await resolveCredential());
     if (!cred) {
       const err = new Error(
@@ -771,7 +936,9 @@ export function createService({ config, warn }) {
       return { cred, token: cached.token, userId: cached.userId || "" };
     }
 
-    if (refreshing.has(key)) return refreshing.get(key);
+    const proxySelection = await resolveProxySelection(boundProxyMode);
+    const egressRefreshKey = `${key}\u0000${proxyEgressKey(proxySelection)}`;
+    if (refreshing.has(egressRefreshKey)) return refreshing.get(egressRefreshKey);
     const task = (async () => {
       try {
         let next;
@@ -792,32 +959,41 @@ export function createService({ config, warn }) {
             next = { token: live.token, exp: live.exp || now + 7200, userId: live.userId || cred.userId, newRefreshToken: null, responseKeys: ["cdp"] };
           } else if (cred.mode === "oauth") {
             if (!cred.refreshToken) {
+              if (cred.refreshTokenIssue) {
+                // data.bin 里的 oauth_refresh_token_v2 是桌面端加密密文（非 JWT）：插件没有解密能力，
+                // 用它发 refresh 请求只会被服务端判 INVALID_REFRESH_TOKEN，把「本地解不开」误归因成
+                // 「服务端作废登录态」。这里直接不发请求，标记本地刷新凭据不可用。
+                const err = new Error(
+                  `本地刷新凭据不可用（data.bin 里的 oauth_refresh_token_v2 ${describeRefreshIssue(cred.refreshTokenIssue)}）：` +
+                    "桌面端以加密密文保存，插件没有解密能力，无法用它自动续期 —— 这不代表服务端把登录态作废。" +
+                    "请在设置面板点「启动 OrcaTerm」走 CDP 活 token；若 OrcaTerm 自身登录态也已失效，再在 OrcaTerm 窗口里重新登录一次。"
+                );
+                err.credentialCode = LOCAL_REFRESH_UNAVAILABLE;
+                throw err;
+              }
               throw new Error("桌面端登录态已过期，且没有 refresh token —— 请在 OrcaTerm 窗口里重新登录一次（插件会自动跟上），或在设置面板点「启动 OrcaTerm」走 CDP 活 token。");
             }
-            next = await refreshOAuthToken(cred);
+            next = await refreshOAuthToken(cred, { proxyMode: proxySelection });
           } else {
-            next = await issueSessionToken(cred);
+            next = await issueSessionToken(cred, { proxyMode: proxySelection });
           }
         } catch (error) {
           const code = credentialErrorCode("", error?.message || "");
           if (code) error.credentialCode = code;
           throw error;
         }
-        cached = { key, token: next.token, exp: next.exp, userId: next.userId, mode: cred.mode };
+        const nextCached = { key, token: next.token, exp: next.exp, userId: next.userId, mode: cred.mode };
+        cached = nextCached;
         // 服务端轮换 refresh token 时回写桌面端 data.bin，否则桌面端下次刷新会失败并掉登录。
         if (next.newRefreshToken) {
           try { await persistDesktopOAuthTokens(cred.source, next); } catch {}
         }
-        try {
-          await mkdir(dirname(cacheFile), { recursive: true });
-          await writeFile(cacheFile, JSON.stringify({ token: next.token, exp: next.exp, key, mode: cred.mode }), "utf8");
-        } catch {}
-        return { cred, token: cached.token, userId: cached.userId || "" };
+        return { cred, token: nextCached.token, userId: nextCached.userId || "" };
       } finally {
-        refreshing.delete(key);
+        refreshing.delete(egressRefreshKey);
       }
     })();
-    refreshing.set(key, task);
+    refreshing.set(egressRefreshKey, task);
     return task;
   }
 
@@ -827,10 +1003,11 @@ export function createService({ config, warn }) {
    * 这是解决「桌面端 token 被轮换 / 服务端会话失效」的核心：不再把单一来源的失败
    * 当成整体失败，而是清掉该来源的内存与磁盘缓存、冷却 60 秒，继续尝试 session / console。
    *
-   * @param {{ force?: boolean }} [options]
+   * @param {{ force?: boolean, proxyMode?: string }} [options]
    * @returns {Promise<{ cred: object, token: string|null, userId: string, degraded: boolean, fromSource: string }>}
    */
-  async function acquireToken({ force = false } = {}) {
+  async function acquireToken({ force = false, proxyMode } = {}) {
+    const boundProxyMode = proxyMode === undefined ? runtime.proxy : proxyMode;
     const chain = await resolveCredentialChain();
     if (chain.length === 0) {
       const err = new Error(
@@ -850,19 +1027,19 @@ export function createService({ config, warn }) {
     for (let i = 0; i < chain.length; i += 1) {
       const cred = chain[i];
       const key = credKey(cred);
-      const cd = cooldowns.get(key);
-      if (cd && cd.until > now) {
+      const cd = activeCooldown(key, boundProxyMode, now);
+      if (cd) {
         // 展示冷却原因（上一次失败的错误），避免只看到「冷却中」无从下手。
         failures.push(`${cred.mode}(${cred.source}): ${cd.reason}（冷却中 ${cd.until - now}s）`);
         continue;
       }
       try {
-        const got = await ensureToken(force, cred);
+        const got = await ensureToken(force, cred, boundProxyMode);
         // 这枚 token 已被上游判无效：不重复透传，冷却该来源并顺延下一候选。
         const rejected = got?.token ? isTokenRejected(got.token) : null;
         if (rejected) {
           const reason = `token 已被上游拒绝（${rejected.reason}）`;
-          cooldowns.set(key, { until: now + 60, reason });
+          cooldowns.set(credentialCooldownKey(key), { until: rejected.until, reason });
           failures.push(`${cred.mode}(${cred.source}): ${reason}`);
           continue;
         }
@@ -870,26 +1047,43 @@ export function createService({ config, warn }) {
         return lastAuth;
       } catch (error) {
         // 凭证类与网络类错误都顺延到下一个候选：单一来源不可用不应中断整条链。
-        const code = error?.credentialCode || credentialErrorCode("", error?.message || "");
+        const proxyFailure = isProxyEgressFailure(error);
+        const code = proxyFailure ? "" : error?.credentialCode || credentialErrorCode("", error?.message || "");
         const reason = code || error?.message || "网络错误";
-        cooldowns.set(key, { until: now + 60, reason });
+        const cooldownKey = code ? credentialCooldownKey(key) : proxyCooldownKey(key, boundProxyMode);
+        cooldowns.set(cooldownKey, { until: now + 60, reason });
         failures.push(`${cred.mode}(${cred.source}): ${reason}`);
       }
     }
 
-    cached = null;
-    lastAuth = null;
-    try { await writeFile(cacheFile, JSON.stringify({}), "utf8"); } catch {}
+    const cacheUsable = Boolean(
+      cached
+      && cached.exp > now
+      && chain.some((candidate) => credKey(candidate) === cached.key)
+      && !isTokenRejected(cached.token)
+    );
+    if (!cacheUsable) {
+      lastAuth = null;
+      try { await writeFileAtomic(cacheFile, JSON.stringify({}), 0o600); } catch {}
+    }
     const refreshDead = failures.some((f) => /INVALID_REFRESH_TOKEN|token 都失效|凭证续期失败/i.test(f));
     const upstreamRejected = failures.some((f) => f.includes("token 已被上游拒绝"));
-    // 本地凭据被服务端作废时，直接给结论，别让用户以为「点一下启动」还能救回来。
+    // data.bin 里的 refresh 凭据本来就是插件解不开的密文：这是「本地拿不到可用刷新凭据」，
+    // 不是「服务端把登录态作废」。两者必须分开归因，否则会把用户引向无谓的重登。
+    const localRefreshUnusable = failures.some(
+      (f) => f.includes(LOCAL_REFRESH_UNAVAILABLE) || f.includes("本地刷新凭据不可用")
+    );
     const deadLogin = refreshDead || upstreamRejected;
-    const verdict = deadLogin
-      ? `服务端已作废本地这枚登录态（access token 被上游拒收${refreshDead ? "，refresh token 也已失效" : ""}），续期后拿到的仍是同一枚废 token，重新点「启动 OrcaTerm」也不会恢复。\n`
-      : "";
-    const guide = deadLogin
-      ? "处理办法只有一步：在 OrcaTerm 窗口退出登录 → 重新登录（微信扫码），登录成功后插件自动跟上，无需改配置。"
-      : "请任选其一：① 在设置面板点「启动 OrcaTerm」打开 CDP 调试端口，活 token 自动跟上（不需要重新登录）；② 若 OrcaTerm 自身登录态已失效，请在 OrcaTerm 窗口里重新登录一次；③ 在设置面板粘贴新的 __Secure-ot_session。";
+    const verdict = localRefreshUnusable
+      ? "本地刷新凭据不可用：data.bin 里的 oauth_refresh_token_v2 是桌面端加密保存的密文，插件没有解密能力，用它续期只会被服务端判无效 —— 这不代表服务端把登录态作废。\n"
+      : deadLogin
+        ? `本地这枚 access token 已被上游拒收${refreshDead ? "，刷新凭据也没能续上" : ""}，续期后拿到的仍是同一枚 token，重新点「启动 OrcaTerm」也不会恢复。\n`
+        : "";
+    const guide = localRefreshUnusable
+      ? "优先在设置面板点「启动 OrcaTerm」打开 CDP 调试端口，活 token 自动跟上（不需要重新登录）；只有 CDP 也不可用（桌面端没在运行，或它自身的登录态也已失效）时，才需要在 OrcaTerm 窗口里重新登录一次。"
+      : deadLogin
+        ? "处理办法只有一步：在 OrcaTerm 窗口退出登录 → 重新登录（微信扫码），登录成功后插件自动跟上，无需改配置。"
+        : "请任选其一：① 在设置面板点「启动 OrcaTerm」打开 CDP 调试端口，活 token 自动跟上（不需要重新登录）；② 若 OrcaTerm 自身登录态已失效，请在 OrcaTerm 窗口里重新登录一次；③ 在设置面板粘贴新的 __Secure-ot_session。";
     const err = new Error(`${verdict}凭证均不可用（${failures.join("；")}）。${guide}`);
     err.code = "INVALID_CREDENTIAL";
     throw err;
@@ -901,19 +1095,16 @@ export function createService({ config, warn }) {
    * 用于上游返回 10050000 等「token 已被轮换」的场景 —— 桌面端每 2 小时换 token
    * 且不回写 data.bin，插件按 JWT exp 判断「未过期」就会一直透传旧 token。
    */
-  async function forceRefreshToken() {
+  async function forceRefreshToken({ proxyMode } = {}) {
     cached = null;
     lastAuth = null;
     // 续期后旧快照/冷却必须一并失效，否则仍会跳过刚被拒绝的来源或取回旧 token。
     // rejectedTokens 例外：它记的是「这枚 token 被服务端判无效」，续期不该清，
     // 否则又会把同一枚废 token 透传回来重试（正是「续期后仍被拒绝」的成因）。
-    cooldowns.clear();
-    desktopSnapshot = null;
-    desktopSnapshotAt = 0;
-    cdpSnapshot = null;
-    cdpSnapshotAt = 0;
-    try { await writeFile(cacheFile, JSON.stringify({}), "utf8"); } catch {}
-    return acquireToken({ force: true });
+    clearCredentialCooldowns();
+    resetCredentialSnapshots();
+    try { await writeFileAtomic(cacheFile, JSON.stringify({}), 0o600); } catch {}
+    return acquireToken({ force: true, proxyMode });
   }
 
   /** 兼容入口：与 reference 保持同名。 */
@@ -925,258 +1116,235 @@ export function createService({ config, warn }) {
   /** 保存凭证（面板调用）。 */
   async function saveCredential({ kind, cookie, uin, skey } = {}) {
     if (kind === "session") {
-      const { cookie: normalized } = normalizeSessionCookie(cookie);
+      const normalized = normalizeSessionCredential(cookie);
       await mkdir(dirname(cookieFile), { recursive: true });
-      await writeFile(cookieFile, normalized, "utf8");
+      await writeFileAtomic(cookieFile, normalized, 0o600);
+      await saveRuntime({ cookie: normalized });
       cached = null;
-      desktopSnapshot = null;
-      desktopSnapshotAt = 0;
-      cdpSnapshot = null;
-      cdpSnapshotAt = 0;
-      try { await writeFile(cacheFile, "{}", "utf8"); } catch {}
-      return { ok: true, cookie: normalized };
-    }
-    if (kind === "console") {
-      await saveRuntime({ uin: uin || "", skey: skey || "" });
-      cached = null;
-      desktopSnapshot = null;
-      desktopSnapshotAt = 0;
-      cdpSnapshot = null;
-      cdpSnapshotAt = 0;
-      try { await writeFile(cacheFile, JSON.stringify({}), "utf8"); } catch {}
+      resetCredentialSnapshots();
+      try { await writeFileAtomic(cacheFile, "{}", 0o600); } catch {}
       return { ok: true };
     }
-    throw new Error("未知的凭证类型");
+    if (kind === "console") {
+      const normalized = normalizeConsoleCredentialPatch({ uin, skey });
+      await saveRuntime(normalized);
+      cached = null;
+      resetCredentialSnapshots();
+      try { await writeFileAtomic(cacheFile, JSON.stringify({}), 0o600); } catch {}
+      return { ok: true };
+    }
+    invalidConfig("kind", "必须是 session 或 console");
   }
 
   /** 清除已保存的凭证。 */
   async function clearCredential() {
     cached = null;
-    desktopSnapshot = null;
-    desktopSnapshotAt = 0;
-    cdpSnapshot = null;
-    cdpSnapshotAt = 0;
-    lastRefresh = null;
-    try { await writeFile(cookieFile, "", "utf8"); } catch {}
-    try { await writeFile(cacheFile, "{}", "utf8"); } catch {}
-    try { await writeFile(join(homedir(), ".dsh", "orcaterm-connect-refresh.json"), "{}", "utf8"); } catch {}
+    resetCredentialSnapshots();
+    resetLastRefresh();
+    await writeFileAtomic(cookieFile, "", 0o600);
+    await writeFileAtomic(cacheFile, "{}", 0o600);
+    await writeFileAtomic(refreshFile, "{}", 0o600);
     await saveRuntime({ cookie: "", uin: "", skey: "" });
     return { ok: true };
   }
 
-  // ---------------- 额度 / 账号 ----------------
-
-  /** 从 Cookie 里取 uin。 */
-  function uinFromCookie(cookie) {
-    const m = String(cookie || "").match(/(?:^|;\s*)(?:ownerUin|uin)=([^;]+)/);
-    if (!m) return "";
-    return m[1].trim().replace(/^O/, "");
-  }
-
-  async function cgiRequest(action, extra = {}) {
-    const auth = await acquireToken();
-    const cred = auth.cred;
-    if (!cred) throw new Error("未找到凭证");
-    const uin = cred.mode === "console" ? cred.uin : uinFromCookie(cred.cookie);
-    const url = `${CGI_API}?action=${encodeURIComponent(action)}&uin=&ownerUin=${encodeURIComponent(uin)}`;
-    const headers = {
-      "content-type": "application/json",
-      origin: ORIGIN,
-      referer: `${ORIGIN}/terminal`,
-      "user-agent": UA,
-      ...extra.headers,
-    };
-    if (cred.mode === "console" || cred.mode === "session") headers.cookie = cred.cookie;
-    else headers.authorization = `Bearer ${extra.token || auth.token || ""}`.trim();
-
-    const res = await upstreamFetch(url, { method: "POST", headers, body: JSON.stringify({ action, data: {} }), timeoutMs: 30000 });
-    const text = await res.text();
-    let json;
-    try { json = JSON.parse(text); } catch { throw new Error(`响应不是 JSON：${text.slice(0, 160)}`); }
-    const r = json?.data?.Response;
-    if (!r || r.Error) throw new Error(r?.Error?.Message || `${action} 失败`);
-    return r;
-  }
-
-  async function fetchQuota() {
-    const r = await cgiRequest("DescribeUserBillingStatus");
-    const list = Array.isArray(r.usageStats) ? r.usageStats : [];
-    const ai = list.find((u) => u.feature === "hunyuan_ai") || null;
-    return {
-      roleType: r.roleType || "unknown",
-      userId: r.userId ?? null,
-      ai: ai
-        ? {
-            limit: ai.quotaLimit,
-            used: ai.quotaUsed,
-            remaining: typeof ai.quotaLimit === "number" && ai.quotaUsed >= 0 ? Math.max(0, ai.quotaLimit - ai.quotaUsed) : null,
-            startDate: ai.quotaStartDate,
-            endDate: ai.quotaEndDate,
-          }
-        : null,
-      all: list.map((u) => ({ feature: u.feature, limit: u.quotaLimit, used: u.quotaUsed, startDate: u.quotaStartDate, endDate: u.quotaEndDate })),
-    };
-  }
-
-  async function fetchProfile() {
-    const r = await cgiRequest("GetUserInfo");
-    return {
-      userId: r.userId ?? null,
-      uin: r.uin ?? null,
-      ownerUin: r.ownerUin ?? null,
-      nickName: r.nickName ?? null,
-      accountType: r.userAccountType ?? null,
-      loginMethod: r.userAccountLoginMethod ?? null,
-    };
-  }
+  // CGI 只读接口（额度 / 账号）。
+  const cgiClient = createCgiClient({ acquireToken, upstreamFetch });
+  const { cgiRequest, fetchProfile, fetchQuota } = cgiClient;
 
   // ---------------- 连通性测试 ----------------
 
   /** 发一条最短请求，看能否拿到正文。 */
   async function testModel(model, options = {}) {
     const target = model || runtime.model;
-    const auth = await acquireToken();
-    const { cred, token, userId } = auth;
-    const seqId = randomUUID();
+    const boundProxyMode = runtime.proxy;
     const started = Date.now();
+    const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(options.timeoutMs, MAX_TIMER_MS)
+      : 40000;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 40000);
+    let reader = null;
+    let readerCancelled = false;
+    let rejectDeadline;
+    const deadlinePromise = new Promise((_, reject) => { rejectDeadline = reject; });
+    deadlinePromise.catch(() => {});
+    const cancelReader = (reason) => {
+      if (!reader || readerCancelled) return;
+      readerCancelled = true;
+      try { void reader.cancel(reason).catch(() => {}); } catch {}
+    };
+    const timer = setTimeout(() => {
+      const error = Object.assign(new Error("超时"), { name: "TimeoutError" });
+      rejectDeadline(error);
+      controller.abort(error);
+      cancelReader(error);
+    }, timeoutMs);
+    const withDeadline = (promise) => Promise.race([promise, deadlinePromise]);
 
     try {
-      const body = buildBody({
-        cid: `cid-${randomUUID()}-orcaterm`,
-        userId: userId || "",
-        model: target,
-        seqId,
-        input: JSON.stringify({ _format: "acp-prompt", version: 1, prompt: [{ type: "text", text: "只回复两个字：你好" }] }),
-        emphasisPrompt: "",
-        files: [],
-        reasoningEffort: runtime.reasoningEffort,
-      });
+      let credentialRetried = false;
+      for (;;) {
+        const auth = await withDeadline(acquireToken({ proxyMode: boundProxyMode }));
+        const { cred, token, userId } = auth;
+        const seqId = randomUUID();
+        const body = buildBody({
+          cid: `cid-${randomUUID()}-orcaterm`,
+          userId: userId || "",
+          model: target,
+          seqId,
+          input: JSON.stringify({ _format: "acp-prompt", version: 1, prompt: [{ type: "text", text: "只回复两个字：你好" }] }),
+          emphasisPrompt: "",
+          files: [],
+          reasoningEffort: runtime.reasoningEffort,
+        });
+        const attribution = typeof getAttributionHeaders === "function" ? getAttributionHeaders() : {};
+        const res = await withDeadline(upstreamFetch(chatUrl(cred), {
+          method: "POST",
+          headers: { ...authHeaders({ cred, token, seqId }), ...attribution },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }, boundProxyMode));
 
-      const res = await upstreamFetch(chatUrl(cred), {
-        method: "POST",
-        headers: authHeaders({ cred, token, seqId }),
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: `HTTP ${res.status}` });
-        return { ok: false, model: target, status: res.status, latencyMs: Date.now() - started, error: `HTTP ${res.status}` };
-      }
-
-      // 上游会用 200 + JSON 体返回错误（凭证失效等），不能当 SSE 流解析；
-      // 偶尔也会回「成功的非流式结果信封」，先按成功结果解析，别误报成错误。
-      if (!isSseResponse(res)) {
-        const text = await res.text().catch(() => "");
-        const outcomeData = parseOutcomeBody(text);
-        if (outcomeData) {
-          const dataText = JSON.stringify(outcomeData);
-          const toolCall = outcomeData.tool && typeof outcomeData.tool === "object" ? parseToolCall(dataText, null) : null;
-          let preview = toolCall ? `[工具调用: ${toolCall.name}]` : askTextOf(outcomeData) || extractAnswer(dataText);
-          // extractAnswer 提取不到正文时会回退返回原始 JSON —— 视作空回答。
-          if (!toolCall && preview === dataText) preview = "";
-          const ok = Boolean(preview);
-          await usage.record({ purpose: "test", model: target, ok, ms: Date.now() - started, firstTokenMs: ok ? Date.now() - started : null });
-          return {
-            ok,
-            model: target,
-            status: 200,
-            latencyMs: Date.now() - started,
-            answerPreview: String(preview || "").slice(0, 160),
-            error: ok ? null : "上游返回了非流式结果信封，但其中没有可展示的内容。",
-          };
+        if (!res.ok) {
+          try { void res.body?.cancel?.().catch?.(() => {}); } catch {}
+          const error = `HTTP ${res.status}`;
+          await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error });
+          return { ok: false, model: target, status: res.status, latencyMs: Date.now() - started, error };
         }
-        const err = parseErrorBody(text);
-        const detail = err?.message || (err ? `code ${err.code}` : "") || text.slice(0, 160);
-        // token 可能已被桌面端轮换：续期一次后自动重测（仅一次，避免循环）。
-        if (isCredentialError(err?.code, err?.message) && !options?._retried) {
-          try {
-            await forceRefreshToken();
-            return await testModel(model, { ...options, _retried: true });
-          } catch (refreshError) {
-            await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: `续期失败：${refreshError?.message ?? refreshError}` });
+
+        if (!isSseResponse(res)) {
+          const text = await readResponseText(res, { timeoutMs, signal: controller.signal });
+          const outcomeData = parseOutcomeBody(text);
+          if (outcomeData) {
+            const dataText = JSON.stringify(outcomeData);
+            const toolCall = outcomeData.tool && typeof outcomeData.tool === "object" ? parseToolCall(dataText) : null;
+            let preview = toolCall ? `[工具调用: ${toolCall.name}]` : askTextOf(outcomeData) || extractAnswer(dataText);
+            if (!toolCall && preview === dataText) preview = "";
+            const ok = Boolean(preview.trim());
+            await usage.record({ purpose: "test", model: target, ok, ms: Date.now() - started, firstTokenMs: ok ? Date.now() - started : null });
             return {
-              ok: false,
+              ok,
               model: target,
-              status: res.status,
+              status: 200,
               latencyMs: Date.now() - started,
-              error: `凭证已失效：${detail}；自动续期也失败：${refreshError?.message ?? refreshError}。请在设置面板点「启动 OrcaTerm」打开调试端口；若 OrcaTerm 自身登录态已掉，在 OrcaTerm 窗口里重新登录一次。`,
+              answerPreview: String(preview || "").slice(0, 160),
+              error: ok ? null : "上游返回了非流式结果信封，但其中没有可展示的内容。",
             };
           }
+          const err = parseErrorBody(text);
+          const detail = err?.message || (err ? `code ${err.code}` : "") || text.slice(0, 160);
+          if (isCredentialError(err?.code, err?.message) && !credentialRetried) {
+            credentialRetried = true;
+            try {
+              await withDeadline(forceRefreshToken({ proxyMode: boundProxyMode }));
+              continue;
+            } catch (refreshError) {
+              const message = `凭证已失效：${detail}；自动续期也失败：${refreshError?.message ?? refreshError}。请在设置面板点「启动 OrcaTerm」打开调试端口；若 OrcaTerm 自身登录态也已掉，在 OrcaTerm 窗口重新登录一次。`;
+              await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: message });
+              return { ok: false, model: target, status: res.status, latencyMs: Date.now() - started, error: message };
+            }
+          }
+          await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: detail });
+          return {
+            ok: false,
+            model: target,
+            status: res.status,
+            latencyMs: Date.now() - started,
+            error: isCredentialError(err?.code, err?.message)
+              ? `凭证已失效：${detail}。请在设置面板点「启动 OrcaTerm」打开调试端口，活 token 会自动跟上；若 OrcaTerm 自身登录态也已掉，在 OrcaTerm 窗口重新登录一次即可。`
+              : detail,
+          };
         }
-        await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: detail });
+
+        reader = res.body.getReader();
+        readerCancelled = false;
+        const decoder = new TextDecoder();
+        const parser = createSseFrameParser();
+        let answer = "";
+        let reasoning = "";
+        let firstTokenMs = null;
+        let streamError = null;
+        let doneReceived = false;
+        let streamBytes = 0;
+        const consumeFrames = (frames) => {
+          for (const frame of frames) {
+            const parsed = parseSseFrame(frame);
+            if (parsed.kind === "done") {
+              doneReceived = true;
+              return;
+            }
+            if (parsed.kind === "error") {
+              streamError = parsed.message;
+              return;
+            }
+            if (parsed.kind !== "event") continue;
+            const evt = parsed.evt;
+            if (!evt || typeof evt !== "object" || Array.isArray(evt)) {
+              streamError = "SSE 帧格式无效";
+              return;
+            }
+            if (evt.code != null && Number(evt.code) !== 0) {
+              streamError = evt.message || `code ${evt.code}`;
+              return;
+            }
+            if (evt.reasoning === true) {
+              const text = typeof evt.reasoningContent === "string" ? evt.reasoningContent : "";
+              if (text.trim()) {
+                reasoning += text;
+                if (firstTokenMs === null) firstTokenMs = Date.now() - started;
+              }
+            } else if (typeof evt.content === "string" && evt.content.trim()) {
+              answer += evt.content;
+              if (firstTokenMs === null) firstTokenMs = Date.now() - started;
+            }
+          }
+        };
+
+        try {
+          readLoop: while (true) {
+            const { done, value } = await withDeadline(reader.read());
+            if (done) break;
+            streamBytes += value.byteLength;
+            if (streamBytes > MAX_SSE_BYTES) {
+              const error = Object.assign(new Error("上游 SSE 流超过安全上限"), { name: "ResponseTooLarge" });
+              cancelReader(error);
+              throw error;
+            }
+            consumeFrames(parser.push(decoder.decode(value, { stream: true })));
+            if (doneReceived || streamError) break readLoop;
+          }
+          if (!doneReceived && !streamError) consumeFrames(parser.finish());
+        } finally {
+          cancelReader();
+          try { reader.releaseLock(); } catch {}
+          reader = null;
+        }
+
+        if (streamError) {
+          await usage.record({ purpose: "test", model: target, ok: false, ms: Date.now() - started, error: streamError });
+          return { ok: false, model: target, status: 200, latencyMs: Date.now() - started, error: streamError };
+        }
+        const ok = Boolean(answer.trim() || reasoning.trim());
+        await usage.record({ purpose: "test", model: target, ok, ms: Date.now() - started, firstTokenMs });
         return {
-          ok: false,
+          ok,
           model: target,
-          status: res.status,
+          status: 200,
           latencyMs: Date.now() - started,
-          error: isCredentialError(err?.code, err?.message)
-            ? `凭证已失效：${detail}。请在设置面板点「启动 OrcaTerm」打开调试端口，活 token 会自动跟上；若 OrcaTerm 自身登录态已掉，在 OrcaTerm 窗口里重新登录一次即可。`
-            : detail,
+          firstTokenMs,
+          answerPreview: answer.slice(0, 160),
+          reasoningPreview: reasoning.slice(0, 160),
+          error: ok ? null : "模型没有返回内容（可能是限流——单账号约 10 次/分钟；也可能是 token 已被轮换，上游对过期 token 是静默空流）。请在设置面板点「启动 OrcaTerm」后稍候再试。",
         };
       }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      let answer = "";
-      let reasoning = "";
-      let firstTokenMs = null;
-
-      while (Date.now() - started < (options.timeoutMs ?? 40000)) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split(/\r?\n\r?\n/);
-        buf = parts.pop() || "";
-        for (const part of parts) {
-          const line = part.trim();
-          if (!line.startsWith("data:")) continue;
-          const parsed = parseSseData(line.slice(5));
-          if (parsed.kind !== "event") continue;
-          const evt = parsed.evt;
-          if (evt.code != null && Number(evt.code) !== 0) {
-            try { reader.cancel(); } catch {}
-            return { ok: false, model: target, error: evt.message || `code ${evt.code}`, latencyMs: Date.now() - started };
-          }
-          if (evt.reasoning === true) {
-            const t = typeof evt.reasoningContent === "string" ? evt.reasoningContent : "";
-            if (t) { reasoning += t; if (firstTokenMs === null) firstTokenMs = Date.now() - started; }
-          } else if (typeof evt.content === "string" && evt.content) {
-            answer += evt.content;
-            if (firstTokenMs === null) firstTokenMs = Date.now() - started;
-          }
-        }
-        if (answer.length > 0 && /taskCompletion|action/.test(answer)) break;
-      }
-      try { reader.cancel(); } catch {}
-
-      const elapsed = Date.now() - started;
-      const ok = answer.length > 0 || reasoning.length > 0;
-      await usage.record({ purpose: "test", model: target, ok, ms: elapsed, firstTokenMs });
-      return {
-        ok,
-        model: target,
-        status: 200,
-        latencyMs: elapsed,
-        firstTokenMs,
-        answerPreview: answer.slice(0, 160),
-        reasoningPreview: reasoning.slice(0, 160),
-        error: ok ? null : "模型没有返回内容（可能是限流——单账号约 10 次/分钟；也可能是 token 已被轮换，上游对过期 token 是静默空流）。请在设置面板点「启动 OrcaTerm」打开调试端口后稍候再试。",
-      };
     } catch (error) {
       const ms = Date.now() - started;
-      await usage.record({ purpose: "test", model: target, ok: false, ms, error: error?.name === "AbortError" ? "超时" : String(error?.message ?? error) });
-      return {
-        ok: false,
-        model: target,
-        latencyMs: ms,
-        error: error?.name === "AbortError" ? "超时" : error?.message ?? String(error),
-      };
+      const message = error?.name === "TimeoutError" || error?.name === "AbortError" ? "超时" : error?.message ?? String(error);
+      await usage.record({ purpose: "test", model: target, ok: false, ms, error: message });
+      return { ok: false, model: target, latencyMs: ms, error: message };
     } finally {
       clearTimeout(timer);
+      cancelReader();
     }
   }
 
@@ -1274,8 +1442,7 @@ export function createService({ config, warn }) {
 
   /** 失效 CDP 探测与活 token 缓存（面板改端口 / exe 路径后调用）。 */
   function bumpCdpCache() {
-    cdpSnapshot = null;
-    cdpSnapshotAt = 0;
+    resetCdpSnapshot();
     cdpStatusCache = null;
     cdpStatusCacheAt = 0;
   }
@@ -1311,16 +1478,22 @@ export function createService({ config, warn }) {
       tokenInfo = { present: false, error: error?.message ?? String(error) };
     }
 
+    const proxyDeadState = proxyChannel.getProxyDead();
+
     return {
-      config: { ...runtime, models: allModels(), options: OPTIONS },
+      config: { ...getPublicRuntime(), models: allModels(), options: OPTIONS },
+      // 当前模型实际下发的档位（已按模型能力收敛）：面板据此渲染单档/多档。
+      effort: resolveEffort(),
+      effortNotice,
       quotaNote: QUOTA_NOTE,
       usage: await usage.summary(30),
       proxy: {
-        configured: runtime.proxy,
-        effective: proxyEffective,
+        configured: runtime.proxy ? safeProxyUrl(runtime.proxy) : runtime.proxy,
+        effective: proxyEffective ? safeProxyUrl(proxyEffective) : "",
         // reachable：{ ok, error }；直连模式（proxyEffective 为空）时为 null
         reachable: proxyProbe,
-        autoDirectUntil: proxyEffective === proxyDead.url && Date.now() < proxyDead.until ? proxyDead.until : null,
+        autoDirectUntil:
+          proxyEffective === proxyDeadState.url && Date.now() < proxyDeadState.until ? proxyDeadState.until : null,
       },
       credential: cred
         ? {
@@ -1344,6 +1517,8 @@ export function createService({ config, warn }) {
                   exp: d.oauth.exp || null,
                   expIso: d.oauth.exp ? new Date(d.oauth.exp * 1000).toISOString() : null,
                   hasRefreshToken: Boolean(d.oauth.refreshToken),
+                  // 非空表示 data.bin 里的刷新凭据形态就不合法（桌面端加密密文），插件不拿它续期。
+                  refreshTokenIssue: d.oauth.refreshTokenIssue || "",
                 }
               : { present: false },
             bins: d.paths.bins.map((p) => ({ path: p, found: Boolean(d.oauth && d.oauth.source === p) })),
@@ -1357,16 +1532,31 @@ export function createService({ config, warn }) {
             },
           }
         : { enabled: false },
-      credentialChain: chain.map((c) => ({
-        mode: c.mode,
-        source: c.source,
-        cooledDown: Boolean(cooldowns.get(credKey(c))?.until) && cooldowns.get(credKey(c)).until > Math.floor(Date.now() / 1000),
-        cooldownReason: cooldowns.get(credKey(c))?.reason ?? null,
-      })),
+      credentialChain: chain.map((c) => {
+        const key = credKey(c);
+        const candidateToken = cached?.key === key
+          ? cached.token
+          : lastAuth?.cred && credKey(lastAuth.cred) === key
+            ? lastAuth.token
+            : c.token;
+        const rejected = candidateToken ? isTokenRejected(candidateToken) : null;
+        const cooldown = activeCooldown(key, runtime.proxy) || (rejected && {
+          until: rejected.until,
+          reason: `token 已被上游拒绝（${rejected.reason}）`,
+        });
+        return {
+          mode: c.mode,
+          source: c.source,
+          cooledDown: Boolean(cooldown),
+          cooldownReason: cooldown?.reason ?? null,
+        };
+      }),
       token: tokenInfo,
       cdpLaunch: await cdpStatus(),
-      lastCall,
-      lastRefresh,
+      lastCall: getPublicLastCall(),
+      // 宿主工具数组结构指纹（首轮采样，进程内常驻）；未采样为 null。
+      toolShape: toolShapeSample,
+      lastRefresh: getLastRefresh(),
       files: { configFile, cookieFile, cacheFile, usageFile: usage.file },
     };
   }
@@ -1374,8 +1564,11 @@ export function createService({ config, warn }) {
   return {
     ready: () => ensureLoaded(),
     getRuntime: () => runtime,
+    getPublicRuntime,
     getModels: allModels,
     getEnabledModels: enabledModels,
+    getEffortNotice,
+    resolveEffort,
     isDisabled,
     setModelEnabled,
     saveRuntime,
@@ -1386,6 +1579,8 @@ export function createService({ config, warn }) {
     getToken,
     forceRefreshToken,
     markTokenRejected,
+    getProxyCooldown,
+    recordProxyFailure,
     saveCredential,
     clearCredential,
     detectDesktop,
@@ -1401,6 +1596,8 @@ export function createService({ config, warn }) {
     usage,
     noteCall,
     getLastCall: () => lastCall,
+    dshHome,
+    attachmentsDir,
     configFile,
     cookieFile,
   };

@@ -4,14 +4,14 @@
  * OrcaTerm 官方在限时免费期不计数（used 恒为 0），所以自己记一份：
  * 每次调用落一条记录，按天聚合，设置面板据此展示真实用量。
  *
- * 存储：~/.dsh/orcaterm-connect-usage.json
+ * 存储：DSH_HOME/orcaterm-connect-usage.json（DSH_HOME 默认 ~/.dsh）
  */
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { withFileLock, writeFileAtomic } from "./file-lock.js";
 
 const KEEP_DAYS = 90;
-const FILE = () => join(homedir(), ".dsh", "orcaterm-connect-usage.json");
 
 function dayKey(ts = Date.now()) {
   const d = new Date(ts);
@@ -19,30 +19,124 @@ function dayKey(ts = Date.now()) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-export function createUsageStore() {
+function emptyUsage() {
+  return { version: 1, days: {} };
+}
+
+function parseUsage(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        parsed.days && typeof parsed.days === "object" && !Array.isArray(parsed.days)) return parsed;
+  } catch {}
+  return emptyUsage();
+}
+
+function applyEntry(data, key, entry) {
+  const day = data.days[key] || (data.days[key] = { total: 0, ok: 0, fail: 0, models: {}, purposes: {} });
+  day.models ||= {};
+  day.purposes ||= {};
+
+  day.total += 1;
+  if (entry.ok) day.ok += 1;
+  else day.fail += 1;
+
+  const purpose = typeof entry.purpose === "string" && entry.purpose ? entry.purpose : "chat";
+  const purposes = day.purposes;
+  const p = Object.hasOwn(purposes, purpose) ? purposes[purpose] : (purposes[purpose] = { n: 0, ok: 0, fail: 0, msSum: 0, msCount: 0, ftSum: 0, ftCount: 0 });
+  p.n += 1;
+  if (entry.ok) p.ok += 1;
+  else p.fail += 1;
+  if (typeof entry.ms === "number" && entry.ms >= 0) {
+    p.msSum += entry.ms;
+    p.msCount += 1;
+  }
+  if (typeof entry.firstTokenMs === "number" && entry.firstTokenMs >= 0) {
+    p.ftSum += entry.firstTokenMs;
+    p.ftCount += 1;
+  }
+
+  const modelId = entry.model || "unknown";
+  const models = day.models;
+  const m = Object.hasOwn(models, modelId) ? models[modelId] : (models[modelId] = { n: 0, ok: 0, fail: 0, msSum: 0, msCount: 0, ftSum: 0, ftCount: 0 });
+  m.n += 1;
+  if (entry.ok) m.ok += 1;
+  else m.fail += 1;
+  if (typeof entry.ms === "number" && entry.ms >= 0) {
+    m.msSum += entry.ms;
+    m.msCount += 1;
+  }
+  if (typeof entry.firstTokenMs === "number" && entry.firstTokenMs >= 0) {
+    m.ftSum += entry.firstTokenMs;
+    m.ftCount += 1;
+  }
+}
+
+export function createUsageStore({ file } = {}) {
+  const envHome = typeof process.env.DSH_HOME === "string" ? process.env.DSH_HOME.trim() : "";
+  const filePath = file || join(envHome || join(homedir(), ".dsh"), "orcaterm-connect-usage.json");
   let cache = null;
+  let loading = null;
+  let pending = [];
   let writing = null;
 
   async function load() {
     if (cache) return cache;
-    try {
-      const parsed = JSON.parse(await readFile(FILE(), "utf8"));
-      cache = parsed && typeof parsed === "object" && parsed.days ? parsed : { version: 1, days: {} };
-    } catch {
-      cache = { version: 1, days: {} };
+    if (!loading) {
+      loading = (async () => {
+        try {
+          cache = parseUsage(await readFile(filePath, "utf8"));
+        } catch {
+          cache = emptyUsage();
+        }
+        return cache;
+      })();
     }
-    return cache;
+    try {
+      return await loading;
+    } finally {
+      loading = null;
+    }
   }
 
-  async function persist() {
+  async function readLatest() {
+    try {
+      return parseUsage(await readFile(filePath, "utf8"));
+    } catch {
+      return emptyUsage();
+    }
+  }
+
+  async function flush() {
     if (writing) return writing;
+    if (pending.length === 0) return;
     writing = (async () => {
       try {
-        const data = await load();
-        await mkdir(dirname(FILE()), { recursive: true });
-        await writeFile(FILE(), JSON.stringify(data), "utf8");
+        await mkdir(dirname(filePath), { recursive: true });
+        // 单实例的并发记录合并成一批；多实例/多进程则在锁内重读后合并。
+        while (pending.length > 0) {
+          const batch = pending;
+          pending = [];
+          let committed = false;
+          try {
+            await withFileLock(filePath, async (assertOwnership) => {
+              const data = await readLatest();
+              for (const item of batch) applyEntry(data, item.key, item.entry);
+              prune(data);
+              await writeFileAtomic(filePath, JSON.stringify(data), 0o600, { beforeRename: assertOwnership });
+              committed = true;
+              cache = data;
+              // 写入期间本实例新收到的记录尚未落盘，补回只读缓存供 summary 使用。
+              for (const item of pending) applyEntry(cache, item.key, item.entry);
+            });
+          } catch {
+            // 只重试未提交的批次；写入期间新到的记录仍留在 pending 队首/队尾，不能清空。
+            if (!committed) pending = [...batch, ...pending];
+            break;
+          }
+        }
       } catch {
-        // 统计失败不影响主流程
+        // mkdir 等前置失败时 pending 尚未剥离，保留给后续 record 重试。
       } finally {
         writing = null;
       }
@@ -50,7 +144,7 @@ export function createUsageStore() {
     return writing;
   }
 
-  async function prune(data) {
+  function prune(data) {
     const keys = Object.keys(data.days).sort();
     while (keys.length > KEEP_DAYS) delete data.days[keys.shift()];
   }
@@ -70,44 +164,23 @@ export function createUsageStore() {
   async function record(entry) {
     const data = await load();
     const key = dayKey();
-    const day = data.days[key] || (data.days[key] = { total: 0, ok: 0, fail: 0, models: {}, purposes: {} });
-
-    day.total += 1;
-    if (entry.ok) day.ok += 1;
-    else day.fail += 1;
-
-    const purpose = typeof entry.purpose === "string" && entry.purpose ? entry.purpose : "chat";
-    // 旧数据没有 purposes 字段，这里懒补齐，保证老文件继续可读可写。
-    const purposes = day.purposes || (day.purposes = {});
-    const p = purposes[purpose] || (purposes[purpose] = { n: 0, ok: 0, fail: 0, msSum: 0, msCount: 0, ftSum: 0, ftCount: 0 });
-    p.n += 1;
-    if (entry.ok) p.ok += 1;
-    else p.fail += 1;
-    if (typeof entry.ms === "number" && entry.ms >= 0) {
-      p.msSum += entry.ms;
-      p.msCount += 1;
+    const snapshot = {
+      ok: entry?.ok,
+      purpose: entry?.purpose,
+      model: entry?.model,
+      ms: entry?.ms,
+      firstTokenMs: entry?.firstTokenMs,
+    };
+    applyEntry(data, key, snapshot);
+    prune(data);
+    pending.push({ key, entry: snapshot });
+    const waitingOn = writing;
+    await flush();
+    if (waitingOn && pending.length > 0 && !writing) {
+      // 并发等待者复用的首批写入失败后，补一次后续 flush，避免 pending 无人重试。
+      // 每个 record 最多补一次；持续失败不会递归或自旋。
+      await flush();
     }
-    if (typeof entry.firstTokenMs === "number" && entry.firstTokenMs >= 0) {
-      p.ftSum += entry.firstTokenMs;
-      p.ftCount += 1;
-    }
-
-    const modelId = entry.model || "unknown";
-    const m = day.models[modelId] || (day.models[modelId] = { n: 0, ok: 0, fail: 0, msSum: 0, msCount: 0, ftSum: 0, ftCount: 0 });
-    m.n += 1;
-    if (entry.ok) m.ok += 1;
-    else m.fail += 1;
-    if (typeof entry.ms === "number" && entry.ms >= 0) {
-      m.msSum += entry.ms;
-      m.msCount += 1;
-    }
-    if (typeof entry.firstTokenMs === "number" && entry.firstTokenMs >= 0) {
-      m.ftSum += entry.firstTokenMs;
-      m.ftCount += 1;
-    }
-
-    await prune(data);
-    await persist();
   }
 
   /** 汇总最近 N 天。 */
@@ -184,9 +257,19 @@ export function createUsageStore() {
   }
 
   async function reset() {
-    cache = { version: 1, days: {} };
-    await persist();
+    if (writing) await writing;
+    try {
+      await mkdir(dirname(filePath), { recursive: true });
+      await withFileLock(filePath, async (assertOwnership) => {
+        pending = [];
+        cache = emptyUsage();
+        await writeFileAtomic(filePath, JSON.stringify(cache), 0o600, { beforeRename: assertOwnership });
+      });
+    } catch {
+      // 统计失败不影响主流程
+    }
+    await flush();
   }
 
-  return { record, summary, reset, file: FILE() };
+  return { record, summary, reset, file: filePath };
 }

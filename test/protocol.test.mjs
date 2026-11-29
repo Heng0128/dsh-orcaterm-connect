@@ -10,7 +10,7 @@
  * 运行：node test/protocol.test.mjs
  */
 import assert from "node:assert/strict";
-import { isCredentialError, parseErrorBody, parseOutcomeBody, previewBody } from "../protocol.js";
+import { createSseFrameParser, isCredentialError, isSseResponse, parseErrorBody, parseOutcomeBody, parseSseData, parseSseFrame, previewBody, readResponseText } from "../protocol.js";
 import { askTextOf } from "../envelope.js";
 
 let checks = 0;
@@ -60,6 +60,116 @@ function eq(actual, expected, label) { checks += 1; assert.deepEqual(actual, exp
   ok(isCredentialError("10050000", "Invalid or expired AccessToken"), "10050000 + Invalid or expired AccessToken 应判为凭证错误");
   const err = parseErrorBody('{"code":"10050000","message":"Invalid or expired AccessToken","error":{"name":"ServerError","message":"Invalid or expired AccessToken"}}');
   ok(err && err.code === "10050000" && err.message === "Invalid or expired AccessToken", "parseErrorBody 提取 code/message（含嵌套 error 字段）");
+}
+
+// ---- isSseResponse：只按显式 SSE 类型放行 ----
+{
+  ok(isSseResponse(new Response("data: x\n\n", { headers: { "content-type": "text/event-stream" } })), "SSE 类型应识别为流");
+  ok(!isSseResponse(new Response("{}", { headers: { "content-type": "application/json" } })), "JSON 类型不应识别为 SSE");
+  ok(!isSseResponse(new Response("{}")), "缺少 content-type 应进入非流式正文解析");
+}
+
+// ---- parseSseFrame：完整帧、多行 data、注释与 SSE 元数据 ----
+{
+  const frame = [
+    ": keep-alive",
+    "event: message",
+    "id: 42",
+    "retry: 1500",
+    'data: {"content":',
+    'data: "hello","reasoning":false}',
+    "",
+  ].join("\r\n");
+  eq(parseSseFrame(frame), { kind: "event", evt: { content: "hello", reasoning: false } }, "多行 data 以换行拼接为 JSON");
+  eq(parseSseFrame("data:first\ndata: second"), { kind: "skip" }, "非 JSON 文本保持 skip");
+  eq(parseSseFrame("data: [DONE]"), { kind: "done" }, "[DONE] 是独立终止状态");
+  eq(parseSseFrame("data: [ERROR]: upstream failed"), { kind: "error", message: "upstream failed" }, "[ERROR] 映射错误");
+  eq(parseSseFrame("data: [ERROR]"), { kind: "error", message: "[ERROR]" }, "裸 [ERROR] 也映射错误");
+  eq(parseSseFrame(": comment\nevent: ping\nid: 1\nretry: 10"), { kind: "skip" }, "无 data 的元数据帧跳过");
+  eq(parseSseFrame(""), { kind: "skip" }, "空帧跳过");
+  eq(parseSseFrame("\uFEFFdata: {\"ok\":true}\r"), { kind: "event", evt: { ok: true } }, "BOM 与 CR 行尾兼容");
+  eq(parseSseData('{"legacy":true}'), { kind: "event", evt: { legacy: true } }, "parseSseData 保持兼容");
+}
+
+// ---- 增量 SSE：CR-only、混合行尾、跨分片 CRLF 与尾帧 ----
+{
+  const parser = createSseFrameParser();
+  eq(parser.push('data: {"content":"一"}\r'), [], "CR 只结束当前行，不提前 dispatch");
+  eq(parser.push('\n\rdata: {"content":"二"}\r\rdata: [DONE]\n\n'), [
+    'data: {"content":"一"}',
+    'data: {"content":"二"}',
+    "data: [DONE]",
+  ], "跨分片 CRLF 与 CR-only 混合帧应正确切分");
+  eq(parser.push(": trailing-heartbeat\r\r"), [": trailing-heartbeat"], "终止后的心跳仍形成独立帧");
+  eq(parser.finish(), [], "完整空行收尾后无重复帧");
+
+  const tail = createSseFrameParser();
+  eq(tail.push('data: {"content":"尾帧"}'), [], "无空行的尾帧先缓冲");
+  eq(tail.finish(), ['data: {"content":"尾帧"}'], "EOF 必须 flush 未闭合帧");
+  eq(tail.finish(), [], "重复 finish 不重复输出");
+
+  const splitTail = createSseFrameParser();
+  eq(splitTail.push('data: {"content":'), [], "尾帧第一分片先缓冲");
+  eq(splitTail.push('"跨分片"}\r'), [], "CR 只结束数据行，尚未遇到空行");
+  eq(splitTail.finish(), ['data: {"content":"跨分片"}'], "跨分片 CR-only 尾帧也须在 EOF 发出");
+  eq(splitTail.finish(), [], "跨分片尾帧不得重复发出");
+}
+
+{
+  const lineLimited = createSseFrameParser({ maxLineChars: 8, maxFrameChars: 64 });
+  assert.throws(() => lineLimited.push("123456789"), { name: "ResponseTooLarge" }, "SSE 单行超过上限必须拒绝");
+
+  const frameLimited = createSseFrameParser({ maxLineChars: 64, maxFrameChars: 10 });
+  assert.throws(() => frameLimited.push("data: 123\nx\n\n"), { name: "ResponseTooLarge" }, "SSE 单帧超过上限必须拒绝");
+
+  const eofLineLimited = createSseFrameParser({ maxLineChars: 8, maxFrameChars: 64 });
+  eq(eofLineLimited.push("12345678"), [], "EOF 尾行恰好达到上限时应保留");
+  eq(eofLineLimited.finish(), ["12345678"], "EOF 尾行边界值应正常 flush");
+  const eofFrameLimited = createSseFrameParser({ maxLineChars: 64, maxFrameChars: 10 });
+  eofFrameLimited.push("data: 12345678");
+  assert.throws(() => eofFrameLimited.finish(), { name: "ResponseTooLarge" }, "SSE EOF 尾帧仍须执行单帧上限");
+}
+
+// ---- readResponseText：UTF-8 分片、总超时与显式释放 ----
+{
+  const bytes = new TextEncoder().encode("你好，世界");
+  const split = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 5));
+      controller.enqueue(bytes.slice(5));
+      controller.close();
+    },
+  });
+  eq(await readResponseText(new Response(split)), "你好，世界", "UTF-8 跨分片不得损坏");
+  eq(await readResponseText(new Response("plain")), "plain", "非 SSE 正文同样读取");
+
+  let cancelReason;
+  let cancelCalls = 0;
+  const hung = new Response(new ReadableStream({
+    pull() { return new Promise(() => {}); },
+    cancel(reason) { cancelCalls += 1; cancelReason = reason; },
+  }));
+  await assert.rejects(readResponseText(hung, { timeoutMs: 20 }), { name: "TimeoutError" });
+  ok(cancelCalls === 1 && cancelReason?.name === "TimeoutError", "正文超时必须取消 reader 且只取消一次");
+
+  const controller = new AbortController();
+  const aborted = new Response(new ReadableStream({
+    pull() { return new Promise(() => {}); },
+    cancel() {},
+  }));
+  const pending = readResponseText(aborted, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+
+  let oversizedCancels = 0;
+  const oversized = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("x".repeat(9)));
+    },
+    cancel() { oversizedCancels += 1; },
+  }));
+  await assert.rejects(readResponseText(oversized, { maxBytes: 8 }), { name: "ResponseTooLarge" });
+  ok(oversizedCancels === 1, "正文超限必须主动取消 reader");
 }
 
 console.log(`[protocol.test] 全部通过（${checks} 项）`);

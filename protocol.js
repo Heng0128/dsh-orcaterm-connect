@@ -14,8 +14,22 @@ import { csrfCode } from "./credentials.js";
 export const CHAT_BASE = "https://lightai.cloud.tencent.com";
 export const CHAT_PATH = "/assistant/chat?name=orcaterm&mode=0";
 
-/** 上游对 max_tokens 的硬上限，超过会被直接拒绝。 */
-export const MAX_OUTPUT_TOKENS = 8096;
+/**
+ * 输出 token 上限。
+ *
+ * 早期按 8096 钳位，导致长回复在信封收尾前被上游截断（表现为
+ * `MALFORMED_RESPONSE`）。实测上游可接受更大输出，故上调至 32768；
+ * 若上游后续拒绝该值，报错会明确指向请求参数，届时再下调。
+ */
+export const MAX_OUTPUT_TOKENS = 32768;
+
+export const MAX_SSE_BYTES = 16 * 1024 * 1024;
+export const MAX_SSE_LINE_CHARS = 1024 * 1024;
+export const MAX_SSE_FRAME_CHARS = 4 * 1024 * 1024;
+
+function sseLimitError(detail) {
+  return Object.assign(new Error(`SSE ${detail}超过安全上限`), { name: "ResponseTooLarge" });
+}
 
 export const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
@@ -104,9 +118,12 @@ export function buildBody({
           kwargs: {
             thinking: { type: "enabled" },
             reasoning_effort: reasoningEffort,
-            ...(Number.isFinite(maxTokens) && maxTokens > 0
-              ? { max_tokens: Math.min(maxTokens, MAX_OUTPUT_TOKENS) }
-              : {}),
+            // 缺省时也必须显式下发：省略该字段会让上游回落到它自己的默认输出上限，
+            // 该默认值远小于 MAX_OUTPUT_TOKENS，长回复会在信封收尾前被截断。
+            max_tokens: Math.min(
+              Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : MAX_OUTPUT_TOKENS,
+              MAX_OUTPUT_TOKENS,
+            ),
           },
         },
         extra: {},
@@ -128,7 +145,7 @@ export function buildBody({
             toolResult,
             tool,
             id: seqId,
-            emphasisPrompt: "",
+            emphasisPrompt,
             files: [],
           }
         : {
@@ -162,19 +179,158 @@ export function parseSseData(data) {
   }
 }
 
+/** 提取完整 SSE 帧中的 data 载荷；无 data 行时返回 null。 */
+export function readSseData(frame) {
+  const text = String(frame ?? "").replace(/^\uFEFF/, "");
+  const data = [];
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    if (!line || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") data.push(value);
+  }
+  return data.length > 0 ? data.join("\n") : null;
+}
+
+/**
+ * 按 SSE 规范解析一个完整帧（不含空行分隔符）。
+ *
+ * 注释行忽略；多个 data: 行以 \n 连接；event:/id:/retry: 是合法元数据，
+ * 本协议只消费 data 载荷，因此解析时不将元数据混进 JSON。
+ *
+ * @param {string} frame 单个 SSE 帧，可带 CRLF / LF / CR 行尾。
+ * @returns {{ kind: "event", evt: object } | { kind: "error", message: string } | { kind: "done" } | { kind: "skip" }}
+ */
+export function parseSseFrame(frame) {
+  const payload = readSseData(frame);
+  if (payload === null) return { kind: "skip" };
+  const text = payload.trim();
+  if (text === "[DONE]") return { kind: "done" };
+  return parseSseData(text);
+}
+
+/** 创建增量 SSE 分帧器，统一处理 LF、CRLF、CR 及跨分片混合行尾。 */
+export function createSseFrameParser({
+  maxLineChars = MAX_SSE_LINE_CHARS,
+  maxFrameChars = MAX_SSE_FRAME_CHARS,
+} = {}) {
+  let line = "";
+  let lines = [];
+  let frameChars = 0;
+  let skipLf = false;
+
+  const dispatch = (frames) => {
+    if (lines.length > 0) frames.push(lines.join("\n"));
+    lines = [];
+    frameChars = 0;
+  };
+  const consumeLine = (frames) => {
+    if (line.length > maxLineChars) throw sseLimitError("单行");
+    if (line === "") {
+      dispatch(frames);
+    } else {
+      const nextSize = frameChars + line.length + (lines.length > 0 ? 1 : 0);
+      if (nextSize > maxFrameChars) throw sseLimitError("单帧");
+      lines.push(line);
+      frameChars = nextSize;
+    }
+    line = "";
+  };
+
+  return {
+    push(chunk) {
+      const frames = [];
+      const text = String(chunk ?? "");
+      for (const ch of text) {
+        if (skipLf) {
+          skipLf = false;
+          if (ch === "\n") continue;
+        }
+        if (ch === "\r") {
+          consumeLine(frames);
+          skipLf = true;
+        } else if (ch === "\n") {
+          consumeLine(frames);
+        } else {
+          line += ch;
+          if (line.length > maxLineChars) throw sseLimitError("单行");
+        }
+      }
+      return frames;
+    },
+    finish() {
+      const frames = [];
+      consumeLine(frames);
+      // EOF 也相当于帧边界：最后一行可能没有换行符，不能只入队而不 dispatch。
+      dispatch(frames);
+      return frames;
+    },
+  };
+}
+
+/** 在统一超时/中止预算内读取 Response 正文，并显式释放 reader。 */
+export async function readResponseText(
+  response,
+  { timeoutMs = 30_000, signal, maxBytes = 4 * 1024 * 1024 } = {},
+) {
+  if (!response?.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let timer = null;
+  let rejectAbort;
+  const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+  abortPromise.catch(() => {});
+  const onAbort = () => {
+    const error = Object.assign(new Error("请求被中止"), { name: "AbortError" });
+    rejectAbort(error);
+    try { void reader.cancel(error).catch(() => {}); } catch {}
+  };
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      const error = Object.assign(new Error(`正文读取超过 ${timeoutMs}ms`), { name: "TimeoutError" });
+      rejectAbort(error);
+      try { void reader.cancel(error).catch(() => {}); } catch {}
+    }, timeoutMs);
+  }
+
+  let text = "";
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        const error = Object.assign(new Error("响应正文过大"), { name: "ResponseTooLarge" });
+        try { void reader.cancel(error).catch(() => {}); } catch {}
+        throw error;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.("abort", onAbort);
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
 /**
  * 判断响应是否为 SSE 流。
  *
  * 上游偶尔会用 HTTP 200 + JSON 体返回错误（典型如凭证失效），
- * 这种响应不能被当成 SSE 帧解析。content-type 缺失时保守地当作流，
- * 交给帧解析和后续兜底逻辑处理。
+ * 这种响应不能被当成 SSE 帧解析。content-type 缺失时按非流式响应读取正文，
+ * 让 JSON 信封仍能进入 parseErrorBody / parseOutcomeBody。
  *
  * @param {Response} res fetch 响应。
  * @returns {boolean} true 表示可以按 SSE 流读取。
  */
 export function isSseResponse(res) {
   const ct = String(res?.headers?.get?.("content-type") || "").toLowerCase();
-  if (!ct) return true;
   return ct.includes("text/event-stream");
 }
 

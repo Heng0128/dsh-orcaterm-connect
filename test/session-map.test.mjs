@@ -64,16 +64,47 @@ const noAgent = () => undefined;
   ok(a.cid !== c.cid, "不同内容 → 不同 cid");
 }
 
-// ---- 5. 兜底时记忆上一个会话 id：标题请求不再靠用户原话哈希 ----
+// ---- 5. A/B 交错后，无 id 请求只按自己的消息内容兜底，不继承最近会话 ----
 {
   const resolver = createSessionResolver({ currentAgent: noAgent });
-  resolver.resolve({ sessionId: "kept-5" });
-  const r = resolver.resolve({ messages: [{ role: "user", content: "随便" }] });
-  eq(r.source, "fallback", "之后无会话 id 仍标记为 fallback");
-  eq(r.cid, "cid-dsh-kept-5-orcaterm-v2", "上一个会话 id 作为稳定的兜底种子，不受后续内容变化影响");
+  const messagesA = [{ role: "user", content: "会话 A" }];
+  const messagesB = [{ role: "user", content: "会话 B" }];
+  const fallbackA = resolver.resolve({ messages: messagesA });
+  resolver.resolve({ sessionId: "session-A" });
+  const fallbackB = resolver.resolve({ messages: messagesB });
+  resolver.resolve({ sessionId: "session-B" });
+  const afterA = resolver.resolve({ messages: messagesA });
+  const afterB = resolver.resolve({ messages: messagesB });
+
+  eq(afterA.source, "fallback", "A 的无 id 请求仍走内容兜底");
+  eq(afterB.source, "fallback", "B 的无 id 请求仍走内容兜底");
+  eq(afterA.cid, fallbackA.cid, "A 的无 id cid 不受穿插的显式会话影响");
+  eq(afterB.cid, fallbackB.cid, "B 的无 id cid 不受穿插的显式会话影响");
+  ok(afterA.cid !== afterB.cid, "A/B 无 id 会话彼此隔离");
+  ok(!afterA.cid.includes("session-A") && !afterB.cid.includes("session-B"), "兜底 cid 不包含最近会话 id");
 }
 
-// ---- 6. 辅助请求派生 -aux-<purpose>，主对话不受影响（回归核心）----
+// ---- 6. 最后一条用户文本相同，但早期历史不同必须得到不同 cid ----
+{
+  const resolver = createSessionResolver({ currentAgent: noAgent });
+  const lastUser = { role: "user", content: "同一个最后问题" };
+  const historyA = [
+    { role: "user", content: "早期问题 A" },
+    { role: "assistant", content: "早期回答 A" },
+    lastUser,
+  ];
+  const historyB = [
+    { role: "user", content: "早期问题 B" },
+    { role: "assistant", content: "早期回答 B" },
+    lastUser,
+  ];
+  const a = resolver.resolve({ messages: historyA });
+  const b = resolver.resolve({ messages: historyB });
+  ok(a.cid !== b.cid, "完整历史参与指纹，不能只哈希最后一条用户文本");
+  eq(resolver.resolve({ messages: historyA }).cid, a.cid, "相同完整消息重复解析保持稳定");
+}
+
+// ---- 7. 辅助请求派生 -aux-<purpose>，主对话不受影响（回归核心）----
 {
   const resolver = createSessionResolver({ currentAgent: () => ({ sessionId: "s1" }) });
   const main = resolver.resolve({});
@@ -85,8 +116,20 @@ const noAgent = () => undefined;
   ok(main.cid !== title.cid, "标题请求与主对话必须不同 cid（否则「你好」会被当成起标题的延续）");
   eq(resolver.resolve({}).cid, main.cid, "辅助请求不影响后续主对话 cid");
 }
+{
+  const resolver = createSessionResolver({ currentAgent: noAgent });
+  const messages = [{ role: "user", content: "无 id 的标题请求" }];
+  const title = resolver.resolve({ messages, purpose: "session-title" });
+  const main = resolver.resolve({ messages });
+  eq(title.cid, `${main.cid}-aux-session-title`, "无 id 标题请求也派生独立 cid");
+  eq(title.parentCid, main.cid, "无 id 标题请求的 parentCid 对应主请求");
+  eq(title.source, "fallback", "无 id 标题请求继承 fallback 来源");
+  ok(title.cid !== main.cid, "无 id 主请求与标题请求不能共用 cid");
+  ok(!("parentCid" in main), "无 id 主请求不带 parentCid");
+  eq(resolver.resolve({ messages }).cid, main.cid, "无 id 标题请求不影响后续主请求");
+}
 
-// ---- 7. purpose 归一化：大写/空白归一，非法值降级为空 ----
+// ---- 8. purpose 归一化：大写/空白归一，非法值降级为空 ----
 {
   const resolver = createSessionResolver({ currentAgent: () => ({ sessionId: "s2" }) });
   const r = resolver.resolve({ purpose: "  Session-Title  " });
@@ -101,23 +144,73 @@ const noAgent = () => undefined;
   }
 }
 
-// ---- 8. 边界：无参 / 空对象 / messages 结构异常都不抛 ----
+// ---- 9. 边界：无参 / 空对象 / messages 结构异常都不抛 ----
 {
   const resolver = createSessionResolver({ currentAgent: noAgent });
-  for (const arg of [undefined, null, {}, { messages: null }, { messages: [] }]) {
+  const malformed = [undefined, null, 42, "bad", { role: "user", content: 42 }];
+  for (const [index, arg] of [
+    undefined,
+    null,
+    {},
+    { messages: null },
+    { messages: [] },
+    { messages: {} },
+    { messages: malformed },
+    { messages: [{ get role() { throw new Error("bad getter"); }, content: "文本" }] },
+  ].entries()) {
     const r = resolver.resolve(arg);
-    ok(typeof r.cid === "string" && r.cid.length > 0, `resolve(${JSON.stringify(arg)}) 返回非空 cid`);
-    ok(/^cid-dsh-[0-9a-f]{32}-orcaterm-v2$/u.test(r.cid), "空内容时用空串哈希，仍稳定");
+    ok(typeof r.cid === "string" && r.cid.length > 0, `异常样例 ${index} 返回非空 cid`);
+    ok(/^cid-dsh-[0-9a-f]{32}-orcaterm-v2$/u.test(r.cid), "空内容或异常内容仍返回稳定哈希形状");
   }
+  eq(resolver.resolve({ messages: [] }).cid, resolver.resolve({ messages: [] }).cid, "空消息重复解析保持稳定");
   const r = resolver.resolve({ messages: [{ role: "user", content: [{ type: "text", text: "数组内容" }] }] });
   ok(/^cid-dsh-[0-9a-f]{32}-orcaterm-v2$/u.test(r.cid), "数组式 content 也能取文本参与哈希");
 }
 
-// ---- 9. currentAgent 抛错时不静默吞掉（暴露问题优于串上下文）----
+// ---- 10. currentAgent 抛错时不静默吞掉（暴露问题优于串上下文）----
 {
   const resolver = createSessionResolver({ currentAgent: () => { throw new Error("boom"); } });
   assert.throws(() => resolver.resolve({}), /boom/u, "currentAgent 抛错应向上冒泡");
   checks += 1;
+}
+
+// ---- 11. 附件身份参与隔离；循环内容安全；工具标识可区分历史 ----
+{
+  const resolver = createSessionResolver({ currentAgent: noAgent });
+  const textBlock = { type: "text", text: "附件说明" };
+  const plain = resolver.resolve({ messages: [{ role: "user", content: [textBlock] }] });
+  const withAttachment = (attachmentId) => resolver.resolve({
+    messages: [{ role: "user", content: [textBlock, { type: "image", attachment: { attachmentId } }] }],
+  });
+  const attachmentA = withAttachment("sha256:aaaa");
+  const attachmentB = withAttachment("sha256:bbbb");
+  ok(attachmentA.cid !== plain.cid, "附件存在时必须与纯文本会话区分");
+  ok(attachmentA.cid !== attachmentB.cid, "相同文本搭配不同附件不得复用同一 cid");
+  eq(withAttachment("sha256:aaaa").cid, attachmentA.cid, "相同附件身份保持稳定");
+
+  const withRawImage = (data) => resolver.resolve({
+    messages: [{ role: "user", content: [textBlock, { type: "image", source: { type: "base64", data } }] }],
+  });
+  ok(withRawImage("AAAA").cid !== withRawImage("BBBB").cid, "缺少附件 id 时按原始载荷摘要区分图片");
+  const withRawFile = (data) => resolver.resolve({
+    messages: [{ role: "user", content: [textBlock, { type: "file", data }] }],
+  });
+  ok(withRawFile(new Uint8Array([0, 255])).cid !== withRawFile(new Uint8Array([0, 254])).cid, "缺少附件 id 时按字节摘要区分文件");
+
+  const cyclicContent = [];
+  cyclicContent.push(textBlock, cyclicContent);
+  const cyclicMessage = { role: "user", content: cyclicContent };
+  cyclicMessage.self = cyclicMessage;
+  eq(resolver.resolve({ messages: [cyclicMessage] }).cid, plain.cid, "循环对象不会崩溃，也不会污染指纹");
+
+  const toolHistory = (id) => [
+    { role: "assistant", content: [{ type: "tool-call", id, name: "read" }] },
+    { role: "tool", toolCallId: id, content: "工具结果" },
+  ];
+  const toolA = resolver.resolve({ messages: toolHistory("call-a") });
+  const toolB = resolver.resolve({ messages: toolHistory("call-b") });
+  ok(toolA.cid !== toolB.cid, "必要的工具标识参与历史指纹");
+  eq(resolver.resolve({ messages: toolHistory("call-a") }).cid, toolA.cid, "相同工具历史保持稳定");
 }
 
 console.log(`session-map.test.mjs: ${checks} 项通过`);

@@ -15,41 +15,63 @@
   ],
   "license": "MIT",
   "exports": {
-    ".": "./index.js",
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "index.d.ts",
     "title.js",
     "retry.js",
     "service.js",
+    "panel-api.js",
+    "jwt.js",
+    "upstream-endpoints.js",
+    "proxy-channel.js",
+    "token-registry.js",
+    "credential-chain.js",
+    "oauth-token.js",
+    "cgi-api.js",
     "credentials.js",
     "protocol.js",
     "envelope.js",
     "messages.js",
     "tool-prompt.js",
+    "tool-receipt.js",
+    "tool-fence.js",
+    "tool-shape.js",
+    "read-ledger.js",
     "usage.js",
+    "file-lock.js",
     "session-map.js",
     "credentials-cdp.js",
     "client.js",
     "proxy-http.js",
     "launch-cdp.js",
+    "adapter/",
     "cordis.patch.yml",
     "locale/en.json",
     "locale/zh.json",
     "icon.svg"
   ],
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.0-0 <5.0.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24.9.0"
   },
   "scripts": {
-    "test": "node test/session-map.test.mjs && node test/cdp.test.mjs && node test/credentials.test.mjs && node test/proxy-http.test.mjs && node test/launch.test.mjs && node test/protocol.test.mjs && node test/adapter.test.mjs"
+    "pretest": "node --check cgi-api.js && node --check client.js && node --check credential-chain.js && node --check credentials-cdp.js && node --check credentials.js && node --check envelope.js && node --check file-lock.js && node --check index.js && node --check jwt.js && node --check launch-cdp.js && node --check messages.js && node --check oauth-token.js && node --check panel-api.js && node --check protocol.js && node --check read-ledger.js && node --check proxy-channel.js && node --check proxy-http.js && node --check retry.js && node --check service.js && node --check session-map.js && node --check title.js && node --check token-registry.js && node --check tool-prompt.js && node --check tool-receipt.js && node --check tool-shape.js && node --check tool-fence.js && node --check upstream-endpoints.js && node --check usage.js && node --check adapter/emit.js && node --check adapter/finish.js && node --check adapter/nonstream.js && node --check adapter/prompt.js && node --check adapter/stream.js && node --check adapter/token-usage.js && node --check adapter/tools.js",
+    "test": "node test/session-map.test.mjs && node test/cdp.test.mjs && node test/credentials-cdp.test.mjs && node test/credentials.test.mjs && node test/credentials-refresh.test.mjs && node test/oauth-token.test.mjs && node test/credential-chain.test.mjs && node test/file-lock.test.mjs && node test/service-config.test.mjs && node test/proxy-http.test.mjs && node test/launch.test.mjs && node test/protocol.test.mjs && node test/envelope.test.mjs && node test/read-ledger.test.mjs && node test/tool-receipt.test.mjs && node test/tool-shape.test.mjs && node test/tool-fence.test.mjs && node test/messages.test.mjs && node test/usage.test.mjs && node test/adapter.test.mjs && node test/client.test.mjs",
+    "test:panel": "node test/panel-api.test.mjs",
+    "test:all": "npm test && npm run test:panel",
+    "test:host": "node test/dsh-host-smoke.test.mjs"
   },
   "dsh": {
     "bundle": {
@@ -62,5 +84,12 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/cordis-plugin-group": "~1.1.0",
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
   }
 }
