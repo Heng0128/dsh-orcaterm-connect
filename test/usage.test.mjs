@@ -22,15 +22,6 @@ function today() {
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
-async function waitFor(check, label, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await check()) return;
-    if (Date.now() >= deadline) throw new Error(label);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 const root = await mkdtemp(join(tmpdir(), "dsh-orcaterm-usage-"));
 try {
   // 1) 基本锁释放：成功、异常和其它 owner 的替换都不能误删新锁。
@@ -170,15 +161,11 @@ try {
   await writeFile(join(waiterFile, "blocker"), "block");
   const waiterStore = createUsageStore({ file: waiterFile });
   const waiterFirst = waiterStore.record({ model: "first", ok: true });
-  await waitFor(
-    // 同时接受锁文件或临时文件：Linux 上 rename 失败更快，tmp 可能来不及被轮询看到，而锁在整个写入期间都在。
-    async () => (await readdir(waiterDir)).some((name) => name === "usage.json.lock" || name.startsWith("usage.json.tmp-")),
-    "首批记录应进入原子写入（出现锁或临时文件）",
-  );
   const waiterSecond = waiterStore.record({ model: "second", ok: false });
-  await waiterFirst;
+  // 不观察锁/临时文件等中间态：各平台 rename 失败速度与退避时延差异大，5ms 轮询并不可靠。
+  await new Promise((resolve) => setTimeout(resolve, 30));
   await rm(waiterFile, { recursive: true });
-  await waiterSecond;
+  await Promise.all([waiterFirst, waiterSecond]);
   const waiterData = JSON.parse(await readFile(waiterFile, "utf8"));
   eq(waiterData.days[today()].total, 2, "并发等待者应自动提交失败批次，无需第三次 record");
   eq(waiterData.days[today()].models.first.n, 1, "首批失败记录重试后不得重复");

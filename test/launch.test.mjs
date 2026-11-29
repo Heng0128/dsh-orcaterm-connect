@@ -467,7 +467,9 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
 // 11. 安全启动：只接受本地盘符 canonical .exe，拒绝 UNC/device/reparse，直接 spawn 无 shell 参数
 {
   if (process.platform === "win32") {
-    const dir = mkdtempSync(join(tmpdir(), "dsh-launch-"));
+    // CI 的 tmpdir 可能位于 junction/reparse 之下：先规范化临时根，
+    // 否则该目录下 specialPath/directoryExe/missing.exe/notExe 全部过不了 canonical 比较。
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "dsh-launch-")));
     const specialPath = join(dir, "OrcaTerm & (safe) %.exe");
     writeFileSync(specialPath, "");
     try {
