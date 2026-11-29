@@ -20,7 +20,6 @@ import {
   expandWinVars,
   cdpProbe,
   launchOrcaTermCdp,
-  startOrcaTermProcess,
   buildOrcaTermStartPlan,
   snapshotOrcaTermProcesses,
   findNewOrcaTermProcesses,
@@ -280,11 +279,12 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
         "默认调用必须继续兼容为失败时返回空数组",
       );
 
-      const result = await launchOrcaTermCdp({ port: 19225, exe: target, timeoutMs: 1000 });
+      // 传 canonical 路径：tmpdir 在部分 CI 上是 junction，原始路径会被 canonical 校验拒绝。
+      const result = await launchOrcaTermCdp({ port: 19225, exe: realpathSync.native(target), timeoutMs: 1000 });
       assert.equal(
         result.status,
         "processCheckFailed",
-        "tasklist 查询失败时必须在 spawn 前返回 processCheckFailed",
+        `tasklist 查询失败时必须在 spawn 前返回 processCheckFailed（actual=${result.status} detail=${result.detail ?? ""}）`,
       );
       assert.equal(result.ok, false);
       assert.equal(result.exe, undefined, "首次进程检查失败时尚未进入具体候选的启动流程");
@@ -441,12 +441,15 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
 
 // 10. 「关闭并重启」未二次确认 → needConfirm，且绝不产生任何进程操作
 //     （端口用确定不存在的 19223，避免命中本机运行中的实例）
+//     仅 Windows：非 Windows 平台在入口即返回 notWindows，不存在重启语义。
 {
-  const r = await launchOrcaTermCdp({ port: 19223, restart: true });
-  assert.equal(r.ok, false);
-  assert.equal(r.status, "needConfirm", `未确认重启应返回 needConfirm，实际 ${r.status}`);
-  assert.match(r.detail ?? "", /确认/);
-  assert.ok(Array.isArray(r.pids), "应把将被影响的 PID 如实回报给面板");
+  if (process.platform === "win32") {
+    const r = await launchOrcaTermCdp({ port: 19223, restart: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, "needConfirm", `未确认重启应返回 needConfirm，实际 ${r.status}`);
+    assert.match(r.detail ?? "", /确认/);
+    assert.ok(Array.isArray(r.pids), "应把将被影响的 PID 如实回报给面板");
+  }
 }
 
 // 11. 安全启动：只接受本地盘符 canonical .exe，拒绝 UNC/device/reparse，直接 spawn 无 shell 参数
