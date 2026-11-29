@@ -8,28 +8,18 @@
  * 内部经工厂装配，只共享 run 的引用。依赖方向：stream → {prompt,tools,emit,nonstream,finish}（无环）。
  */
 import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
-import { createService } from "../service.js";
-import { createPanelHandler } from "../panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, isProtocolEnvelopeText, parseToolCall } from "../envelope.js";
-import { createSessionResolver } from "../session-map.js";
+import { LlmError, attributionHeaders } from "@deepseek-ai/dsh-llm";
+
+import { createEnvelopeStreamer, extractAnswer, isProtocolEnvelopeText, parseToolCall } from "../envelope.js";
+
 import { TOOL_NOT_ALLOWED } from "../tool-prompt.js";
 import { buildToolReceipt } from "../tool-receipt.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "../messages.js";
+import { contextLimitMessage, isContextOverflowError, supportsImages } from "../messages.js";
 import {
   authHeaders,
   buildBody,
   chatUrl,
+  classifyFinishReason,
   createSseFrameParser,
   isCredentialError,
   isSseResponse,
@@ -38,13 +28,14 @@ import {
   parseOutcomeBody,
   parseSseFrame,
   previewBody,
+  readFinishReason,
   readResponseText,
   readSseData,
 } from "../protocol.js";
 import { describeNetError } from "../proxy-http.js";
 import { backoffMs, delay } from "../retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "../title.js";
-import { isDefinitelyUnsent, isExplicitToolResultRejection, settleFinish, snapshotRuntime, streamTimeoutPartialFinish, streamTimeoutReason } from "./finish.js";
+
+import { isDefinitelyUnsent, isExplicitToolResultRejection, snapshotRuntime, streamTimeoutPartialFinish, streamTimeoutReason } from "./finish.js";
 import { collectPromptImages, createPromptContext } from "./prompt.js";
 import { createToolResultLedger, resolveToolFollowUp } from "./tools.js";
 import { createEmitLayer } from "./emit.js";
@@ -240,12 +231,10 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
       reasoningEffort: requestedEffort.effort,
     });
 
-
   // ---- 工具结果账本 + 事件发射层（adapter/tools.js、adapter/emit.js）----
   const ledger = createToolResultLedger(host, run, toolResultLeases);
   const emitLayer = createEmitLayer({ host, run, runtime, isTitlePurpose, service, toolDefs: tools });
-  const { resetPumpState, emitTitleText, emitToolCall, routeEnvelopeOut } = emitLayer;
-
+  const { resetPumpState } = emitLayer;
 
     // ---- 请求 + 消费：出口统一记一次 usage（覆盖所有硬失败 throw 与正常消费，恰好一次/调用） ----
     run.attempt.usedModel = requestedModel;
@@ -273,11 +262,10 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
     // 标题请求不重试；工具结果回灌可能已被上游消费，重放等于重复提交。
     const streamReplayable = !isTitlePurpose && !isToolFollowUp && !(reviewTool && ledger.possiblySent);
 
-
   // ---- 流式层 / 非流式层（adapter/stream.js、adapter/nonstream.js）----
   const streamLayer = createStreamLayer({
     host, run, runtime, isTitlePurpose, service, emitLayer, attemptTimeoutMs,
-    streamTotalTimeoutMs, streamIdleTimeoutMs, streamHardTimeoutMs, streamReplayable, signal, trimInfo,
+    streamTotalTimeoutMs, streamIdleTimeoutMs, streamHardTimeoutMs, streamReplayable, signal, trimInfo, allowedTools,
   });
   const nonStreamLayer = createNonStreamLayer({
     host, run, runtime, isTitlePurpose, service, allowedTools, requestedModel, emitLayer,
@@ -503,8 +491,6 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
       diag.usedModel = run.attempt.usedModel;
       diag.degraded = run.attempt.usedModel !== requestedModel;
       service.noteCall(diag);
-
-
 
       // 上游有时用 200 + JSON 体返回错误（凭证失效、限流等），不能当 SSE 流解析；
       // 有时则回「成功的非流式结果信封」（{"code":0,"data":{action...}}）——即使请求里写了
@@ -757,7 +743,6 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
         return replayRes;
       };
 
-
       /**
        * 回灌纠正回执：工具被白名单拦截 / 参数不合 Schema 时，带着结构化修正信息再问一次，
        * 取代「静默丢弃 → 模型只能自己猜」。返回 true 表示已下发新响应，调用方 continue 重读流。
@@ -794,7 +779,6 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
           return false;
         }
       };
-
 
       // 参考项目精髓：上游对已被轮换/过期的 token 不报 401，而是静默返回空流。
       // 所以遇到空流先强制续期一次（CDP 来源会重读活 token）并重发一次，再报 EMPTY_RESPONSE。
@@ -1031,6 +1015,11 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
     } finally {
       ledger.settle();
       const ok = !st.empty && (st.finish?.kind === "stop" || st.finish?.kind === "tool-calls");
+      // 畸形判定合并两条路径：SSE 帧级 MALFORMED_RESPONSE，与信封级未闭合（diag.malformed）。
+      const malformedCall =
+        diag.malformed != null || st.finish?.reason?.failure?.code === "MALFORMED_RESPONSE";
+      const truncatedCall =
+        st.finishReason != null && classifyFinishReason(st.finishReason) === "truncated";
       service.usage
         .record({
           model: run.attempt.usedModel,
@@ -1041,6 +1030,10 @@ async function* streamChunksCore(host, options, runtimeSnapshot, meter) {
           purpose: isTitlePurpose
             ? "session-title"
             : (typeof options.purpose === "string" && options.purpose ? options.purpose : "chat"),
+          // 质量维度：畸形（协议无法解析/信封未闭合）与截断（上游宣告 length 类结束原因）分开统计。
+          malformed: malformedCall,
+          truncated: truncatedCall,
+          finishReason: st.finishReason || undefined,
         })
         .catch(() => {});
     }
@@ -1061,8 +1054,8 @@ export function createStreamLayer({
   streamReplayable = false,
   signal,
   trimInfo,
+  allowedTools,
 }) {
-  const { st, diag } = run;
   const { routeEnvelopeOut, emitTitleText, emitToolCall } = emitLayer;
 
     /** 处理一段已切分好的 SSE 帧。 */
@@ -1114,6 +1107,9 @@ export function createStreamLayer({
           return;
         }
         const evt = parsed.evt;
+        // 上游结束原因：只在首次出现时落状态，后续帧不得覆盖（多帧重复宣告时保持第一个）。
+        const finishReason = readFinishReason(evt);
+        if (finishReason && st.finishReason === null) st.finishReason = finishReason;
 
         if (evt.code != null && Number(evt.code) !== 0) {
           st.terminated = true;
@@ -1509,14 +1505,17 @@ export function createStreamLayer({
         const malformedEnvelope = tail.incomplete === true;
         if (malformedEnvelope) {
           const rawText = typeof tail.text === "string" ? tail.text : "";
+          const reasonClass = classifyFinishReason(st.finishReason);
           diag.malformed = {
             stage: "envelope",
             bytes: Buffer.byteLength(rawText, "utf8"),
             head: rawText.slice(0, 2048),
             // 尾部片段：区分「停在字符串中间」与「只差最后几个闭括号」，两者修法不同。
             tail: rawText.slice(-512),
-            // 上游是否已正常宣告结束：true=输出被长度截断，false=链路中途断开。
+            // 上游是否已正常宣告结束：done + length 类原因才是真截断；done 但无原因是「宣告结束却不完整」，仍归畸形。
             doneReceived: st.doneReceived === true,
+            finishReason: st.finishReason || null,
+            outcome: st.doneReceived && reasonClass === "truncated" ? "truncated" : (st.doneReceived ? "malformed-after-done" : "disconnect"),
           };
           service.noteCall(diag);
         }

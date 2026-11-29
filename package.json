@@ -71,7 +71,10 @@
     "test": "node test/session-map.test.mjs && node test/cdp.test.mjs && node test/credentials-cdp.test.mjs && node test/credentials.test.mjs && node test/credentials-refresh.test.mjs && node test/oauth-token.test.mjs && node test/credential-chain.test.mjs && node test/file-lock.test.mjs && node test/service-config.test.mjs && node test/proxy-http.test.mjs && node test/launch.test.mjs && node test/protocol.test.mjs && node test/envelope.test.mjs && node test/read-ledger.test.mjs && node test/tool-receipt.test.mjs && node test/tool-shape.test.mjs && node test/tool-fence.test.mjs && node test/messages.test.mjs && node test/usage.test.mjs && node test/adapter.test.mjs && node test/client.test.mjs",
     "test:panel": "node test/panel-api.test.mjs",
     "test:all": "npm test && npm run test:panel",
-    "test:host": "node test/dsh-host-smoke.test.mjs"
+    "test:host": "node test/dsh-host-smoke.test.mjs",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dsh": {
     "bundle": {
@@ -90,6 +93,8 @@
     "@deepseek-ai/cordis-plugin-group": "~1.1.0",
     "@deepseek-ai/dsh": "0.2.2-rc.5",
     "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "eslint": "^8.57.1",
+    "prettier": "^3.10.1"
   }
 }

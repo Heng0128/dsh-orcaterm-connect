@@ -7,41 +7,10 @@
  * 全部函数首参 host（适配器实例）或 run（本轮流状态箱），只持引用不复制状态；
  * 本模块不导入 adapter/ 内其它层，避免循环依赖。
  */
-import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
-import { createService } from "../service.js";
-import { createPanelHandler } from "../panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, parseToolCall } from "../envelope.js";
-import { createSessionResolver } from "../session-map.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "../messages.js";
-import {
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  isCredentialError,
-  isSseResponse,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  previewBody,
-  readResponseText,
-  readSseData,
-} from "../protocol.js";
-import { describeNetError } from "../proxy-http.js";
-import { backoffMs, delay } from "../retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "../title.js";
+
+import { LlmError } from "@deepseek-ai/dsh-llm";
+
+import { isCredentialError } from "../protocol.js";
 
 export const MAX_RETRY_AFTER_MS = 2_147_483_647;
 
@@ -129,7 +98,6 @@ export function isExplicitToolResultRejection({ status, code, message } = {}) {
   }
   return false;
 }
-
 
 // ---- 限流冷却（原 OrcaTermAdapter 方法，逐字迁移）----
 export function recordRateLimitHint(host, response) {

@@ -7,42 +7,12 @@
  * 账本只持有本轮 run 内对象的引用与三个状态位，不复制实例状态。
  * 依赖方向：tools → finish（无环）。
  */
-import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
-import { createService } from "../service.js";
+
+import { LlmError } from "@deepseek-ai/dsh-llm";
+
 import { createReadLedger } from "../read-ledger.js";
-import { createPanelHandler } from "../panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, parseToolCall } from "../envelope.js";
-import { createSessionResolver } from "../session-map.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "../messages.js";
-import {
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  isCredentialError,
-  isSseResponse,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  previewBody,
-  readResponseText,
-  readSseData,
-} from "../protocol.js";
-import { describeNetError } from "../proxy-http.js";
-import { backoffMs, delay } from "../retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "../title.js";
+
+import { findTrailingToolResults, textOf, toAcpEnvelope } from "../messages.js";
 
 // ---- 工具结果预留（原 OrcaTermAdapter 方法）----
 export function reserveToolResult(host, options) {
@@ -195,7 +165,7 @@ export function resolveToolFollowUp({
 
 // ---- 工具结果账本：提交 / 标记不确定 / 收尾结算 ----
 export function createToolResultLedger(host, run, toolResultLeases) {
-  const { st, diag } = run;
+  const { st } = run;
   const ledger = { committed: false, possiblySent: false };
 
     const commit = () => {

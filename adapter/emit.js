@@ -8,41 +8,10 @@
  * 依赖方向：emit → finish（无环）。
  */
 import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
-import { createService } from "../service.js";
-import { createPanelHandler } from "../panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, parseToolCall } from "../envelope.js";
-import { createSessionResolver } from "../session-map.js";
+
 import { BRIDGE_SERVER, TOOL_SERVER_FIELD, TOOL_TYPE } from "../tool-prompt.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "../messages.js";
-import {
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  isCredentialError,
-  isSseResponse,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  previewBody,
-  readResponseText,
-  readSseData,
-} from "../protocol.js";
-import { describeNetError } from "../proxy-http.js";
-import { backoffMs, delay } from "../retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "../title.js";
+
+import { firstLineTitle } from "../title.js";
 
 /** 工具描述上限：只用于工具调用的展示字段，超长会挤占界面。 */
 const TOOL_DESC_LIMIT = 60;
@@ -79,6 +48,8 @@ export function createEmitLayer({ host, run, runtime, isTitlePurpose, service, t
       st.terminated = false;
       st.doneReceived = false;
       st.finish = null;
+      // 上游宣告的结束原因（原始字符串），收尾时据此区分「正常说完 / 长度截断」。
+      st.finishReason = null;
       st.empty = false;
       st.titlePending = "";
       st.titleDone = false;
@@ -127,7 +98,6 @@ export function createEmitLayer({ host, run, runtime, isTitlePurpose, service, t
       service.noteCall(diag);
       return { type: "tool-call-delta", index: callIndex, id: callId, name, argumentsDelta: JSON.stringify(args ?? {}) };
     }
-
 
     /**
      * 把 envelope 的一个输出路由到实时通道（叙述累加/转发、正文去重、工具登记）。

@@ -18,54 +18,15 @@
  *   adapter/nonstream.js 非流式分支
  *   adapter/finish.js    收尾与错误映射（终态、限流、超时 / Retry-After）
  */
-import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
+
+import { LlmAdapter, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
 import { createService } from "./service.js";
 import { createPanelHandler } from "./panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, parseToolCall } from "./envelope.js";
+
 import { createSessionResolver } from "./session-map.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "./messages.js";
-import {
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  isCredentialError,
-  isSseResponse,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  previewBody,
-  readResponseText,
-  readSseData,
-} from "./protocol.js";
-import { describeNetError } from "./proxy-http.js";
-import { backoffMs, delay } from "./retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "./title.js";
-import {
-  PROVIDER,
-  collectPromptImages,
-  createPromptContext,
-  discoverModels,
-  listModels,
-  prepareCall,
-  providerInfo,
-  providerRetryPolicy,
-  resolveModel,
-  resolveModelFromRuntime,
-} from "./adapter/prompt.js";
-import { rateLimitError, recordRateLimitHint, settleFinish as settleFinishImpl, throwIfRateLimited } from "./adapter/finish.js";
+
+import { PROVIDER, discoverModels, listModels, prepareCall, providerInfo, providerRetryPolicy, resolveModel, resolveModelFromRuntime } from "./adapter/prompt.js";
+import { rateLimitError, recordRateLimitHint, throwIfRateLimited } from "./adapter/finish.js";
 import { reserveToolResult } from "./adapter/tools.js";
 import { streamChunks as streamChunksImpl } from "./adapter/stream.js";
 
@@ -159,7 +120,6 @@ class OrcaTermAdapter extends LlmAdapter {
   async discoverModels(request, signal) {
     return discoverModels(this, request, signal);
   }
-
 
   /** 必须同步返回 AsyncIterable。 */
   stream(options, runtimeSnapshot) {

@@ -170,13 +170,6 @@ export function totalChars(messages) {
   return total;
 }
 
-function isToolRelated(message) {
-  if (!message) return false;
-  if (message.role === "tool") return true;
-  const content = Array.isArray(message.content) ? message.content : [];
-  return content.some((b) => b && b.type === "tool-call");
-}
-
 /**
  * 裁剪消息历史，使其不超过字符预算。
  *

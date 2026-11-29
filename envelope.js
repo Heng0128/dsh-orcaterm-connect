@@ -135,48 +135,6 @@ export function findStringValueStart(text, key) {
   return m.index + m[0].length;
 }
 
-function findRootStringValueStart(text, key, rootStart = 0) {
-  const src = String(text ?? "");
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = Math.max(0, rootStart); i < src.length; i += 1) {
-    const ch = src[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      const start = i;
-      i += 1;
-      escaped = false;
-      while (i < src.length) {
-        if (escaped) escaped = false;
-        else if (src[i] === "\\") escaped = true;
-        else if (src[i] === '"') break;
-        i += 1;
-      }
-      if (depth === 1 && src.slice(start + 1, i) === key) {
-        let j = i + 1;
-        while (/\s/.test(src[j] ?? "")) j += 1;
-        if (src[j] !== ":") continue;
-        j += 1;
-        while (/\s/.test(src[j] ?? "")) j += 1;
-        if (src[j] === '"') return j + 1;
-      }
-      continue;
-    }
-    if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) break;
-    }
-  }
-  return -1;
-}
-
 /** 找到 `"tool": {` 中 `{` 的下标。 */
 export function findToolObjectStart(text) {
   const re = /"tool"\s*:\s*\{/g;

@@ -434,3 +434,52 @@ export function credentialErrorCode(code, message) {
   if (isCredentialError(code, message)) return "INVALID_CREDENTIAL";
   return "";
 }
+
+/** finish_reason 字段别名：不同网关/版本写法不一致，按顺序取第一个非空值。 */
+const FINISH_REASON_KEYS = ["finish_reason", "finishReason", "stop_reason", "stopReason"];
+
+/**
+ * 从一帧上游事件里提取 finish_reason（原始字符串，未归类）。
+ *
+ * 兼容三种落位：事件顶层、`data` / `outcome` / `result` 内层；
+ * 数值型（部分网关用数字枚举）统一转字符串。取不到返回 null。
+ *
+ * @param {object} evt parseSseData 得到的 event 对象。
+ * @returns {string|null}
+ */
+export function readFinishReason(evt) {
+  if (!evt || typeof evt !== "object" || Array.isArray(evt)) return null;
+  for (const source of [evt, evt.data, evt.outcome, evt.result]) {
+    if (!source || typeof source !== "object") continue;
+    for (const key of FINISH_REASON_KEYS) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    }
+  }
+  return null;
+}
+
+/**
+ * 把 finish_reason 归一成终态类别：
+ * - truncated：长度/token 上限截断（length、max_tokens、too_long、truncated…）
+ * - stop：正常说完（stop、end、complete、finished、normal、ok、done…）
+ * - filtered：内容过滤 / 拒答（filter、sensitive、blocked、refusal、censor…）
+ * - other：已知取值但不属于以上三类
+ * - none：上游没给 finish_reason
+ *
+ * 关键区分：畸形信封（结构不闭合、没有 finish_reason）不能算截断，
+ * 必须是「上游已宣告结束、但输出被长度截断」才算 truncated。
+ *
+ * @param {string|null} reason readFinishReason 的原始值。
+ * @returns {"truncated"|"stop"|"filtered"|"other"|"none"}
+ */
+export function classifyFinishReason(reason) {
+  const text = String(reason ?? "").trim().toLowerCase();
+  if (!text) return "none";
+  if (text.includes("length") || text.includes("max_token") || text.includes("token_limit") || text.includes("too_long") || text.includes("truncat")) return "truncated";
+  if (text.includes("filter") || text.includes("sensitive") || text.includes("blocked") || text.includes("refusal") || text.includes("censor")) return "filtered";
+  if (text.includes("stop") || text.includes("end") || text.includes("complete") || text.includes("finished") || text.includes("normal") || text.includes("done") || text === "ok") return "stop";
+  return "other";
+}
+

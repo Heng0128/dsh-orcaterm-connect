@@ -209,6 +209,35 @@ try {
   eq(persistentData.days[today()].models.first.n, 1, "持续失败期间首批 pending 不得丢失");
   eq(persistentData.days[today()].models.second.n, 1, "持续失败期间并发 pending 不得丢失");
   eq(persistentData.days[today()].models.third.n, 1, "恢复后新增记录应正常提交");
+
+  // 9) 质量维度：畸形/截断独立于 ok 计数，且能随 summary 输出百分比与原因分布。
+  const qualityDir = join(root, "quality");
+  await mkdir(qualityDir);
+  const qualityFile = join(qualityDir, "usage.json");
+  const qualityStore = createUsageStore({ file: qualityFile });
+  await Promise.all([
+    qualityStore.record({ model: "m1", ok: true, ms: 5, purpose: "chat" }),
+    qualityStore.record({ model: "m1", ok: false, ms: 6, purpose: "chat", malformed: true, finishReason: null }),
+    qualityStore.record({ model: "m2", ok: true, ms: 7, purpose: "chat", truncated: true, finishReason: "length" }),
+    qualityStore.record({ model: "m2", ok: false, ms: 8, purpose: "chat", malformed: true, truncated: true, finishReason: "length" }),
+    qualityStore.record({ model: "m1", ok: true, ms: 9, purpose: "chat" }),
+  ]);
+  const qSummary = await qualityStore.summary(1);
+  eq(qSummary.today.total, 5, "质量用例：总调用数");
+  eq(qSummary.today.ok, 3, "质量用例：成功数（截断但说完也算成功）");
+  eq(qSummary.today.malformed, 2, "今日畸形计数");
+  eq(qSummary.today.truncated, 2, "今日截断计数");
+  eq(qSummary.range.malformed, 2, "range 畸形计数与今日一致");
+  eq(qSummary.range.truncated, 2, "range 截断计数与今日一致");
+  eq(qSummary.successRate, 60, "成功率独立计算");
+  eq(qSummary.malformedRate, 40, "畸形率");
+  eq(qSummary.truncatedRate, 40, "截断率");
+  eq(qSummary.finishReasons.length, 1, "finishReasons 按原因去重");
+  eq(qSummary.finishReasons[0], { reason: "length", n: 2 }, "finishReasons 计数正确");
+  const qualityRaw = JSON.parse(await readFile(qualityFile, "utf8"));
+  eq(qualityRaw.days[today()].malformed, 2, "落盘保留畸形计数");
+  eq(qualityRaw.days[today()].truncated, 2, "落盘保留截断计数");
+  eq(qualityRaw.days[today()].finishReasons, { length: 2 }, "落盘保留 finish_reason 分布");
 } finally {
   await rm(root, { recursive: true, force: true });
 }

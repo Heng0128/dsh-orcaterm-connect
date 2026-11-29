@@ -33,13 +33,19 @@ function parseUsage(raw) {
 }
 
 function applyEntry(data, key, entry) {
-  const day = data.days[key] || (data.days[key] = { total: 0, ok: 0, fail: 0, models: {}, purposes: {} });
+  const day = data.days[key] || (data.days[key] = { total: 0, ok: 0, fail: 0, malformed: 0, truncated: 0, finishReasons: {}, models: {}, purposes: {} });
   day.models ||= {};
   day.purposes ||= {};
+  day.finishReasons ||= {};
 
   day.total += 1;
   if (entry.ok) day.ok += 1;
   else day.fail += 1;
+  // 质量维度独立于 ok：畸形是「协议/信封不可解析」，截断是「上游宣告长度上限」，二者可各自单独发生。
+  if (entry.malformed) day.malformed += 1;
+  if (entry.truncated) day.truncated += 1;
+  const reason = typeof entry.finishReason === "string" && entry.finishReason ? entry.finishReason : "";
+  if (reason) day.finishReasons[reason] = (day.finishReasons[reason] || 0) + 1;
 
   const purpose = typeof entry.purpose === "string" && entry.purpose ? entry.purpose : "chat";
   const purposes = day.purposes;
@@ -170,6 +176,10 @@ export function createUsageStore({ file } = {}) {
       model: entry?.model,
       ms: entry?.ms,
       firstTokenMs: entry?.firstTokenMs,
+      // pending 重放/合并时也必须带上质量维度，否则并发批次会丢统计。
+      malformed: entry?.malformed === true,
+      truncated: entry?.truncated === true,
+      finishReason: typeof entry?.finishReason === "string" ? entry.finishReason : undefined,
     };
     applyEntry(data, key, snapshot);
     prune(data);
@@ -190,6 +200,9 @@ export function createUsageStore({ file } = {}) {
     let rangeTotal = 0;
     let rangeOk = 0;
     let rangeFail = 0;
+    let rangeMalformed = 0;
+    let rangeTruncated = 0;
+    const reasonAgg = new Map();
     const dayRows = [];
     const modelAgg = new Map();
     const purposeAgg = new Map();
@@ -199,6 +212,11 @@ export function createUsageStore({ file } = {}) {
       rangeTotal += row.total;
       rangeOk += row.ok;
       rangeFail += row.fail;
+      rangeMalformed += row.malformed || 0;
+      rangeTruncated += row.truncated || 0;
+      for (const [reason, n] of Object.entries(row.finishReasons || {})) {
+        reasonAgg.set(reason, (reasonAgg.get(reason) || 0) + n);
+      }
       dayRows.push({ date: key, total: row.total, ok: row.ok, fail: row.fail });
       for (const [modelId, m] of Object.entries(row.models || {})) {
         const agg = modelAgg.get(modelId) || { n: 0, ok: 0, fail: 0, msSum: 0, msCount: 0, ftSum: 0, ftCount: 0 };
@@ -226,11 +244,25 @@ export function createUsageStore({ file } = {}) {
     }
 
     const today = dayKey();
-    const todayRow = data.days[today] || { total: 0, ok: 0, fail: 0 };
+    const todayRow = data.days[today] || { total: 0, ok: 0, fail: 0, malformed: 0, truncated: 0 };
 
     return {
-      today: { date: today, total: todayRow.total, ok: todayRow.ok, fail: todayRow.fail },
-      range: { days: keys.length, total: rangeTotal, ok: rangeOk, fail: rangeFail },
+      today: {
+        date: today,
+        total: todayRow.total,
+        ok: todayRow.ok,
+        fail: todayRow.fail,
+        malformed: todayRow.malformed || 0,
+        truncated: todayRow.truncated || 0,
+      },
+      range: {
+        days: keys.length,
+        total: rangeTotal,
+        ok: rangeOk,
+        fail: rangeFail,
+        malformed: rangeMalformed,
+        truncated: rangeTruncated,
+      },
       days: dayRows,
       models: [...modelAgg.entries()]
         .map(([model, t]) => ({
@@ -253,6 +285,12 @@ export function createUsageStore({ file } = {}) {
         }))
         .sort((a, b) => b.n - a.n),
       successRate: rangeTotal > 0 ? Math.round((rangeOk / rangeTotal) * 100) : null,
+      // 畸形/截断独立于成功率：一次调用可以既成功又截断（说完但到长度上限），也可以畸形且失败。
+      malformedRate: rangeTotal > 0 ? Math.round((rangeMalformed / rangeTotal) * 100) : null,
+      truncatedRate: rangeTotal > 0 ? Math.round((rangeTruncated / rangeTotal) * 100) : null,
+      finishReasons: [...reasonAgg.entries()]
+        .map(([reason, n]) => ({ reason, n }))
+        .sort((a, b) => b.n - a.n),
     };
   }
 

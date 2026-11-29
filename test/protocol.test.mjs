@@ -10,7 +10,7 @@
  * 运行：node test/protocol.test.mjs
  */
 import assert from "node:assert/strict";
-import { createSseFrameParser, isCredentialError, isSseResponse, parseErrorBody, parseOutcomeBody, parseSseData, parseSseFrame, previewBody, readResponseText } from "../protocol.js";
+import { classifyFinishReason, createSseFrameParser, isCredentialError, isSseResponse, parseErrorBody, parseOutcomeBody, parseSseData, parseSseFrame, previewBody, readFinishReason, readResponseText } from "../protocol.js";
 import { askTextOf } from "../envelope.js";
 
 let checks = 0;
@@ -170,6 +170,31 @@ function eq(actual, expected, label) { checks += 1; assert.deepEqual(actual, exp
   }));
   await assert.rejects(readResponseText(oversized, { maxBytes: 8 }), { name: "ResponseTooLarge" });
   ok(oversizedCancels === 1, "正文超限必须主动取消 reader");
+}
+
+// ---- finish_reason：提取与终态归类（长度截断 / 正常停止 / 过滤 / 无值区分）----
+{
+  eq(readFinishReason(null), null, "null → null");
+  eq(readFinishReason({}), null, "空对象 → null");
+  eq(readFinishReason({ data: { finish_reason: "" } }), null, "空白原因 → null");
+  eq(readFinishReason({ finish_reason: "   " }), null, "纯空白不算有效原因");
+  eq(readFinishReason({ finish_reason: "stop" }), "stop", "顶层 finish_reason");
+  eq(readFinishReason({ finishReason: "length" }), "length", "驼峰别名 finishReason");
+  eq(readFinishReason({ stop_reason: "max_tokens" }), "max_tokens", "stop_reason 别名");
+  eq(readFinishReason({ result: { stopReason: "content_filter" } }), "content_filter", "内层 result.stopReason");
+  eq(readFinishReason({ data: { finish_reason: 2 } }), "2", "数值枚举转字符串");
+  eq(readFinishReason({ finish_reason: "stop", data: { finish_reason: "length" } }), "stop", "多落位取第一个非空");
+
+  eq(classifyFinishReason(null), "none", "null → none");
+  eq(classifyFinishReason(""), "none", "空串 → none");
+  eq(classifyFinishReason("length"), "truncated", "length → truncated");
+  eq(classifyFinishReason("max_tokens"), "truncated", "max_tokens → truncated");
+  eq(classifyFinishReason("TOOL_CALL_LENGTH_LIMIT"), "truncated", "工具调用超长度上限同样归 truncated");
+  eq(classifyFinishReason("stop"), "stop", "stop → stop");
+  eq(classifyFinishReason("end_turn"), "stop", "end_turn → stop");
+  eq(classifyFinishReason("content_filter"), "filtered", "content_filter → filtered");
+  eq(classifyFinishReason("sensitive"), "filtered", "sensitive → filtered");
+  eq(classifyFinishReason("unknown_reason"), "other", "未知原因 → other");
 }
 
 console.log(`[protocol.test] 全部通过（${checks} 项）`);

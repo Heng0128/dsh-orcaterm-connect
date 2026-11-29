@@ -139,6 +139,7 @@ async function withDeletionGuard(lockPath, fn, { waitMs = 0 } = {}) {
     try {
       await rmdir(guardPath);
     } catch (error) {
+      // eslint-disable-next-line no-unsafe-finally -- 清理失败必须抛出，覆盖原始返回/异常是刻意语义
       if (!isMissing(error)) throw error;
     }
   }

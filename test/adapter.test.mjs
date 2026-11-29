@@ -3347,4 +3347,27 @@ for (const [configuredTotal, expectedTotal] of [[500, 200], [45, 45]]) {
 }
 
 rmSync(work, { recursive: true, force: true });
+// ---- AV. finish_reason：截断与畸形分流记账，互不混淆 ----
+{
+  // 正常说完但到长度上限：ok=true、truncated=true、malformed=false，并保留原始原因。
+  const truncatedBody = 'data: {"content":"说了一半","finish_reason":"length"}\n\ndata: [DONE]\n\n';
+  const { adapter: a1, records: r1 } = await makeAdapter([() => sseResponse(truncatedBody)]);
+  await drain(a1, { ...OPTIONS, sessionId: "s-finish-length" });
+  eq(r1.length, 1, "AV: 截断场景 usage 恰好记录 1 次");
+  eq(r1.at(-1).ok, true, "AV: 有正文且正常收尾仍记为成功");
+  eq(r1.at(-1).truncated, true, "AV: record.truncated=true");
+  eq(r1.at(-1).malformed, false, "AV: record.malformed=false");
+  eq(r1.at(-1).finishReason, "length", "AV: record.finishReason 保留原始值");
+
+  // 畸形信封未闭合且上游没给 finish_reason：算畸形，不算截断。
+  const payload = '{"action":"tool","tool":{"type":"ui","name":"read_file","args":{"path":"x"';
+  const malformedBody = `data: ${JSON.stringify({ content: payload })}\n\ndata: [DONE]\n\n`;
+  const { adapter: a2, records: r2 } = await makeAdapter([() => sseResponse(malformedBody)]);
+  await drain(a2, { ...OPTIONS, sessionId: "s-finish-malformed", tools: [{ name: "read_file" }] });
+  eq(r2.length, 1, "AV: 畸形场景 usage 恰好记录 1 次");
+  eq(r2.at(-1).malformed, true, "AV: record.malformed=true");
+  eq(r2.at(-1).truncated, false, "AV: 无 finish_reason 不得误判为截断");
+  eq(r2.at(-1).finishReason, undefined, "AV: 无 finish_reason 时 record.finishReason 缺省");
+}
+
 console.log(`[adapter.test] 全部通过（${checks} 项）`);

@@ -9,49 +9,15 @@
  * 装配类函数以「参数入、结果出」的纯函数形态工作，不持有本轮流状态。
  * 依赖方向：prompt → finish（无环）。
  */
-import { randomUUID } from "node:crypto";
-import { LlmAdapter, LlmError, attributionHeaders, resolveImageAttachmentAccess } from "@deepseek-ai/dsh-llm";
-import {
-  createService,
-  REASONING_EFFORTS as SERVICE_REASONING_EFFORTS,
-  reasoningCapabilitiesOf,
-  resolveEffortForModel,
-} from "../service.js";
-import { createPanelHandler } from "../panel-api.js";
-import { askTextOf, createEnvelopeStreamer, extractAnswer, parseToolCall } from "../envelope.js";
-import { createSessionResolver } from "../session-map.js";
+
+import { REASONING_EFFORTS as SERVICE_REASONING_EFFORTS, reasoningCapabilitiesOf, resolveEffortForModel } from "../service.js";
+
 import { buildToolPrompt, BRIDGE_SERVER } from "../tool-prompt.js";
 import { sampleToolShape } from "../tool-shape.js";
-import {
-  collectImageFiles,
-  contextLimitMessage,
-  findTrailingToolResults,
-  isContextOverflowError,
-  supportsImages,
-  systemInstructionOf,
-  textOf,
-  toAcpEnvelope,
-  trimHistory,
-} from "../messages.js";
-import {
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  isCredentialError,
-  isSseResponse,
-  MAX_OUTPUT_TOKENS,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  previewBody,
-  readResponseText,
-  readSseData,
-} from "../protocol.js";
-import { describeNetError } from "../proxy-http.js";
-import { backoffMs, delay } from "../retry.js";
-import { cleanTitle, firstLineTitle, lastUserMessage, TITLE_CONTRACT } from "../title.js";
+import { collectImageFiles, findTrailingToolResults, systemInstructionOf, toAcpEnvelope, trimHistory } from "../messages.js";
+import { MAX_OUTPUT_TOKENS } from "../protocol.js";
+
+import { lastUserMessage, TITLE_CONTRACT } from "../title.js";
 import { abortable, snapshotRuntime } from "./finish.js";
 
 export const PROVIDER = "orcaterm";

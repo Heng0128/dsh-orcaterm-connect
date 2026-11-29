@@ -10,38 +10,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { createUsageStore } from "./usage.js";
-import {
-  buildConsoleCookie,
-  desktopCandidatePaths,
-  harvestDesktopCookies,
-  harvestDesktopOAuth,
-  normalizeSessionCookie,
-} from "./credentials.js";
-import { harvestDesktopLiveToken } from "./credentials-cdp.js";
-import {
-  cdpProbe,
-  findOrcaTermInstallations,
-  launchOrcaTermCdp,
-  listRunningOrcaTerm,
-} from "./launch-cdp.js";
-import { askTextOf, extractAnswer, parseToolCall } from "./envelope.js";
-import {
-  UA,
-  authHeaders,
-  buildBody,
-  chatUrl,
-  createSseFrameParser,
-  credentialErrorCode,
-  isCredentialError,
-  isSseResponse,
-  MAX_SSE_BYTES,
-  parseErrorBody,
-  parseOutcomeBody,
-  parseSseFrame,
-  readResponseText,
-} from "./protocol.js";
-import { createProxyFetch, detectSystemProxy, describeNetError, isProxyTransportError, normalizeProxyUrl, probeProxy, shouldBypassProxy } from "./proxy-http.js";
+import { buildConsoleCookie, normalizeSessionCookie } from "./credentials.js";
 
+import { cdpProbe, findOrcaTermInstallations, launchOrcaTermCdp, listRunningOrcaTerm } from "./launch-cdp.js";
+import { askTextOf, extractAnswer, parseToolCall } from "./envelope.js";
+import { authHeaders, buildBody, chatUrl, createSseFrameParser, credentialErrorCode, isCredentialError, isSseResponse, MAX_SSE_BYTES, parseErrorBody, parseOutcomeBody, parseSseFrame, readResponseText } from "./protocol.js";
+import { isProxyTransportError } from "./proxy-http.js";
 
 /** 可用模型清单。
  *
@@ -445,8 +419,6 @@ import { createTokenRegistry } from "./token-registry.js";
 
 export { parseJwt };
 
-
-
 /**
  * CDP 端口取值优先级：环境变量 ORCATERM_CDP_PORT > 面板配置 cdpPort > 默认 9223。
  * 面板里的「启动」按钮与活 token 读取都用同一个值，保证一致。
@@ -583,7 +555,7 @@ export function createService({ config, warn, getAttributionHeaders = () => ({})
 
   // 上游 token 拒绝登记：指纹与 TTL 由 token-registry.js 持有。
   const tokenRegistry = createTokenRegistry();
-  const { isTokenRejected, markTokenRejected, tokenFingerprint } = tokenRegistry;
+  const { isTokenRejected, markTokenRejected } = tokenRegistry;
 
   /** CDP 端口/安装位置探测缓存 TTL：60 秒（面板状态展示用，不频繁起 PowerShell）。 */
   const CDP_STATUS_TTL_MS = 60_000;
@@ -964,7 +936,7 @@ export function createService({ config, warn, getAttributionHeaders = () => ({})
                 // 用它发 refresh 请求只会被服务端判 INVALID_REFRESH_TOKEN，把「本地解不开」误归因成
                 // 「服务端作废登录态」。这里直接不发请求，标记本地刷新凭据不可用。
                 const err = new Error(
-                  `本地刷新凭据不可用（data.bin 里的 oauth_refresh_token_v2 ${describeRefreshIssue(cred.refreshTokenIssue)}）：` +
+                  `本地刷新凭据不可用（data.bin 里的 oauth_refresh_token_v2 形态判定：${cred.refreshTokenIssue}）：` +
                     "桌面端以加密密文保存，插件没有解密能力，无法用它自动续期 —— 这不代表服务端把登录态作废。" +
                     "请在设置面板点「启动 OrcaTerm」走 CDP 活 token；若 OrcaTerm 自身登录态也已失效，再在 OrcaTerm 窗口里重新登录一次。"
                 );
@@ -1150,7 +1122,7 @@ export function createService({ config, warn, getAttributionHeaders = () => ({})
 
   // CGI 只读接口（额度 / 账号）。
   const cgiClient = createCgiClient({ acquireToken, upstreamFetch });
-  const { cgiRequest, fetchProfile, fetchQuota } = cgiClient;
+  const { fetchProfile, fetchQuota } = cgiClient;
 
   // ---------------- 连通性测试 ----------------
 
