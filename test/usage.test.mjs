@@ -171,8 +171,9 @@ try {
   const waiterStore = createUsageStore({ file: waiterFile });
   const waiterFirst = waiterStore.record({ model: "first", ok: true });
   await waitFor(
-    async () => (await readdir(waiterDir)).some((name) => name.startsWith("usage.json.tmp-")),
-    "首批记录应进入原子写入",
+    // 同时接受锁文件或临时文件：Linux 上 rename 失败更快，tmp 可能来不及被轮询看到，而锁在整个写入期间都在。
+    async () => (await readdir(waiterDir)).some((name) => name === "usage.json.lock" || name.startsWith("usage.json.tmp-")),
+    "首批记录应进入原子写入（出现锁或临时文件）",
   );
   const waiterSecond = waiterStore.record({ model: "second", ok: false });
   await waiterFirst;

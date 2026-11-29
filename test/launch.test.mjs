@@ -471,9 +471,11 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
     const specialPath = join(dir, "OrcaTerm & (safe) %.exe");
     writeFileSync(specialPath, "");
     try {
+      // CI 的 tmpdir 可能是 junction：传 canonical 路径，避免把测试环境本身的 reparse 当成被测风险。
+      const specialCanonical = realpathSync.native(specialPath);
       assert.equal(
-        validateOrcaTermTarget(specialPath),
-        realpathSync.native(specialPath),
+        validateOrcaTermTarget(specialCanonical),
+        specialCanonical,
         "含 shell 元字符的本地绝对文件应返回 canonical 路径",
       );
       assert.throws(() => validateOrcaTermTarget("OrcaTerm.exe"), /绝对路径/, "相对路径必须拒绝");
