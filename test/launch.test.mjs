@@ -444,11 +444,23 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
 //     仅 Windows：非 Windows 平台在入口即返回 notWindows，不存在重启语义。
 {
   if (process.platform === "win32") {
-    const r = await launchOrcaTermCdp({ port: 19223, restart: true });
-    assert.equal(r.ok, false);
-    assert.equal(r.status, "needConfirm", `未确认重启应返回 needConfirm，实际 ${r.status}`);
-    assert.match(r.detail ?? "", /确认/);
-    assert.ok(Array.isArray(r.pids), "应把将被影响的 PID 如实回报给面板");
+    // 显式给出 canonical exe：CI 上没有安装 OrcaTerm，自动发现会先落到 noExe，测不到重启确认语义。
+    const dir = mkdtempSync(join(tmpdir(), "dsh-launch-confirm-"));
+    const target = join(dir, "OrcaTerm.exe");
+    writeFileSync(target, "");
+    try {
+      const r = await launchOrcaTermCdp({
+        port: 19223,
+        restart: true,
+        exe: realpathSync.native(target),
+      });
+      assert.equal(r.ok, false);
+      assert.equal(r.status, "needConfirm", `未确认重启应返回 needConfirm，实际 ${r.status}（${r.detail ?? ""}）`);
+      assert.match(r.detail ?? "", /确认/);
+      assert.ok(Array.isArray(r.pids), "应把将被影响的 PID 如实回报给面板");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -531,7 +543,8 @@ const testCreatedAt = "2026-11-25T01:02:03.000Z";
 }
 
 // 12. 精确关停必须失败关闭：查询失败或 exe 无法确认时不能继续 taskkill
-{
+//     仅 Windows：killOrcaTermPids 在非 Windows 入口即返回「仅支持 Windows」，无 CIM/tasklist 语义可测。
+if (process.platform === "win32") {
   const queryFailed = await killOrcaTermPids([123456], {
     expectExe: "C:\\OrcaTerm\\OrcaTerm.exe",
     describeProcesses: async () => { throw new Error("CIM unavailable"); },
